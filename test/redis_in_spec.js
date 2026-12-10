@@ -5,6 +5,7 @@ const redisNode = require("../redis.js");
 const { cleanupKeys } = require("./helpers/cleanup");
 const { directRedis, redisConfigNode } = require("./helpers/deployment");
 const {
+  hadStatus,
   waitForBlockedCommand,
   waitForSubscription: waitForRedisSubscription,
 } = require("./helpers/wait");
@@ -1284,7 +1285,7 @@ describe("redis-in node", () => {
   }
 
   async function statusSeen(node, text) {
-    if (node.status.args.some(([s]) => s && s.text === text)) {
+    if (hadStatus(node, (s) => s.text === text)) {
       return;
     }
     await waitForStatus(node, (s) => s.text === text, 3000);

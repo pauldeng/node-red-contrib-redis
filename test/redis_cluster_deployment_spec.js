@@ -7,7 +7,12 @@ const helper = require("node-red-node-test-helper");
 const Redis = require("ioredis");
 const redisNode = require("../redis.js");
 const { commandNode, expectError, helperNode, invoke, load } = require("./helpers/topology");
-const { waitForBlockedCommand, waitForNodeProp, waitForSubscription } = require("./helpers/wait");
+const {
+  hadStatus,
+  waitForBlockedCommand,
+  waitForNodeProp,
+  waitForSubscription,
+} = require("./helpers/wait");
 const {
   clusterProneFlow,
   runClusterProneCrossSlotFailures,
@@ -710,7 +715,7 @@ describeCluster("Redis Cluster auth deployment", () => {
         await load(helper, redisNode, flow);
         const node = helper.getNode("ff-node");
         const loaded = (s) => s && s.text === "library not loaded";
-        if (!node.status.args.some(([s]) => loaded(s))) {
+        if (!hadStatus(node, loaded)) {
           for await (const [status] of on(node, "call:status", {
             signal: AbortSignal.timeout(5000),
           })) {

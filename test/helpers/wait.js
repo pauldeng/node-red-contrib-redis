@@ -62,4 +62,12 @@ async function waitForBlockedCommand(client, command, timeoutMs = 2000) {
   throw new Error(`Blocked ${command} was not ready`);
 }
 
-module.exports = { waitForBlockedCommand, waitForNodeProp, waitForSubscription };
+// True when this node already called status() with a matching status. The test helper spies
+// on the shared Node prototype, so node.status.args holds every node's calls: filter by node.
+function hadStatus(node, predicate) {
+  return node.status
+    .getCalls()
+    .some((call) => call.thisValue === node && call.args[0] && predicate(call.args[0]));
+}
+
+module.exports = { hadStatus, waitForBlockedCommand, waitForNodeProp, waitForSubscription };

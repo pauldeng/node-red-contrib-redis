@@ -191,7 +191,7 @@ Read:
 
 Read:
 
-- `../redis.js` `attachStatusListeners`, `gracefulQuit`, `disconnect`
+- `../lib/connections.js` `attachStatusListeners` (status fan-out), `gracefulQuit`, `disconnect`
 - `../test/redis_status_spec.js`
 
 ## What each project doc covers

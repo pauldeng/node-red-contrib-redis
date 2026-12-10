@@ -78,7 +78,8 @@ A per-node-type cheat-sheet of which id each node uses lives in `REFERENCE_MAP.m
 
 ## Status model
 
-`attachStatusListeners` connects node status to Redis client events:
+`attachStatusListeners` in `lib/connections.js` adds a node to the status fan-out of its client.
+Each client has one set of listeners for these events, for all nodes that use it:
 
 - `ready`
 - `error`
@@ -86,7 +87,11 @@ A per-node-type cheat-sheet of which id each node uses lives in `REFERENCE_MAP.m
 - `reconnecting`
 - `end`
 
-It also sets initial status immediately from `client.status` so reused connections still show the correct state when a node starts.
+On `ready`, each node gets the green "connected" status, or its own `onReady` callback runs in
+its place (the Lua script and library load). A node that joins a client that is already ready
+gets its status, or its `onReady`, at once. The cleanup function removes the node; the last node
+removes the listeners. The registry's own `error` listener stays until the client ends. The
+client keeps the default listener limit, so a real listener leak shows a warning.
 
 ## Shutdown model
 

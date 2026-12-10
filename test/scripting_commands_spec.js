@@ -4,7 +4,7 @@ const helper = require("node-red-node-test-helper");
 const redisNode = require("../redis.js");
 const { cleanupKeys } = require("./helpers/cleanup");
 const { directRedis, redisConfigNode } = require("./helpers/deployment");
-const { waitForNodeProp } = require("./helpers/wait");
+const { hadStatus, waitForNodeProp } = require("./helpers/wait");
 
 helper.init(require.resolve("node-red"));
 
@@ -1017,7 +1017,7 @@ describe("Scripting commands", () => {
 
   async function nodeReady(node, text = "connected") {
     const signal = AbortSignal.timeout(3000);
-    if (node.status.args.some(([s]) => s && s.text === text)) return;
+    if (hadStatus(node, (s) => s.text === text)) return;
     for await (const [call] of on(node, "call:status", { signal })) {
       if (call.args[0] && call.args[0].text === text) return;
     }
@@ -1387,6 +1387,90 @@ describe("Scripting commands", () => {
       } finally {
         client.disconnect();
       }
+    }
+  );
+  // ── T2b: the status fan-out still runs each Lua node's onReady (library load) ──
+
+  // A config with a connection name, so CLIENT LIST shows the one shared connection.
+  const FAN_NAME = "t2b-fan-shared";
+  const fanConfig = redisConfigNode("config-fan", "Fan", { connectionName: FAN_NAME });
+
+  const fanLua = (id, lib) => ({
+    id,
+    type: "redis-lua-script",
+    server: "config-fan",
+    name: "lua " + lib,
+    mode: "function",
+    readonly: false,
+    keyval: 0,
+    func:
+      "#!lua name=" + lib + "\nredis.register_function('" + lib + "fn', function() return 1 end)",
+    fname: lib + "fn",
+    block: false,
+    wires: [[]],
+  });
+
+  async function libraries() {
+    return (await probe.function("list")).map((lib) => lib[1]).sort();
+  }
+
+  async function sharedIds() {
+    const list = await probe.client("LIST");
+    return list
+      .split("\n")
+      .filter((line) => line.includes(" name=" + FAN_NAME + " "))
+      .map((line) => line.match(/^id=(\d+)/)[1]);
+  }
+
+  async function nextStatus(events, text) {
+    for await (const [call] of events) {
+      if (call.args[0] && call.args[0].text === text) return;
+    }
+  }
+
+  it(
+    "two redis-lua-script nodes on one client both reload their library after CLIENT KILL",
+    { timeout: 8000 },
+    async function () {
+      await loadFlowAsync([fanConfig, fanLua("fan-a", "fana"), fanLua("fan-b", "fanb")]);
+      const a = helper.getNode("fan-a");
+      const b = helper.getNode("fan-b");
+      await nodeReady(a, "library loaded");
+      await nodeReady(b, "library loaded");
+      const ids = await sharedIds();
+      ids.should.have.length(1, "both nodes use one connection");
+      await probe.function("flush");
+      // Iterators first: a status from before the kill must not satisfy the wait.
+      const signal = AbortSignal.timeout(5000);
+      const aEvents = on(a, "call:status", { signal });
+      const bEvents = on(b, "call:status", { signal });
+      await probe.client("KILL", "ID", ids[0]);
+      await nextStatus(aEvents, "library loaded");
+      await nextStatus(bEvents, "library loaded");
+      (await libraries()).should.containDeep(["fana", "fanb"]);
+      const after = await sharedIds();
+      after.should.have.length(1);
+      after[0].should.not.equal(ids[0], "the one connection reconnected");
+    }
+  );
+
+  it(
+    "a redis-lua-script node that joins a ready shared client loads its library",
+    { timeout: 8000 },
+    async function () {
+      await loadFlowAsync([fanConfig, fanLua("fan-a", "fanjoina")]);
+      await nodeReady(helper.getNode("fan-a"), "library loaded");
+      const ids = await sharedIds();
+      ids.should.have.length(1);
+      await probe.function("flush");
+      // Deploy only the new node: the config and fan-a keep their ready connection.
+      await helper.setFlows(
+        [fanConfig, fanLua("fan-a", "fanjoina"), fanLua("fan-late", "fanjoinb")],
+        "nodes"
+      );
+      await nodeReady(helper.getNode("fan-late"), "library loaded");
+      (await libraries()).should.eql(["fanjoinb"]);
+      (await sharedIds()).should.eql(ids, "the new node joined the same connection");
     }
   );
 });

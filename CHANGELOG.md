@@ -64,6 +64,9 @@ All notable changes to this project are documented here. This project follows
   file to the GitHub release. CI checks the package contents and installs the tarball into a
   clean Node-RED 5 with npm 11 and npm 12. Workflow actions are pinned to commit SHAs, and
   Dependabot updates them.
+- **One set of status listeners for each connection.** Nodes that share a Redis connection no
+  longer add five listeners each, and the client keeps the default listener limit, so a real
+  listener leak shows a warning.
 - `ioredis` is now 6.1.1.
 - **Integer precision.** Integer replies up to 2^53-1 (9007199254740991) are now exact.
   ioredis 6.0 returned 9007199254740992 for this value. Larger values still round: `INCRBY`

@@ -7,6 +7,7 @@ const path = require("path");
 const { EventEmitter, once, on } = require("node:events");
 const helper = require("node-red-node-test-helper");
 const redisNode = require("../redis.js");
+const { hadStatus } = require("./helpers/wait");
 const Redis = require("ioredis");
 const {
   badRedisConfigNode,
@@ -43,7 +44,7 @@ function onStatus(node, predicate, done) {
 // Resolves when node.status() is called with a matching status (event with a deadline).
 async function waitStatus(node, predicate) {
   const signal = AbortSignal.timeout(10000);
-  if (node.status.args.some(([s]) => s && predicate(s))) {
+  if (hadStatus(node, predicate)) {
     return;
   }
   for await (const [call] of on(node, "call:status", { signal })) {
