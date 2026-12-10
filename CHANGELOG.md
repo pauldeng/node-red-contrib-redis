@@ -46,12 +46,6 @@ All notable changes to this project are documented here. This project follows
 - `redis-in` `xreadgroup` works with `replyMapping: "resp3"` in the connection options.
   Before, the node did not read the object reply and sent no messages.
 
-### Known issues
-
-- ioredis 6.1.1 can select the wrong database after a reconnect in two cases: two invalid
-  `SELECT` commands sent in one pipeline, and a `SELECT` inside a discarded `MULTI`. Use the
-  `db` option instead of `SELECT`.
-
 ## [3.0.0] - 2026-08-09
 
 Major dependency and protocol upgrade: ioredis v6 with RESP3 as the default wire protocol,

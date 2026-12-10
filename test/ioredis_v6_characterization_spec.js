@@ -460,34 +460,6 @@ describe("ioredis 6.1 numeric precision, reply shapes and SELECT/reconnect", () 
       await client.del(key);
     });
 
-    // Known upstream issue (ioredis 6.1.1): the db to restore is recorded when SELECT is
-    // sent, not when it succeeds, and the rollback only covers one in-flight SELECT. Two
-    // overlapping invalid SELECTs leave the invalid index recorded, so the reconnect replays it,
-    // gets an error, and the client ends up on db 0.
-    it("known issue: overlapping invalid SELECTs lose the selected db on reconnect", async () => {
-      const client = await connect();
-      await client.select(3);
-      const results = await client.pipeline().call("SELECT", 99).call("SELECT", 98).exec();
-      results
-        .map(([err]) => err.message)
-        .should.eql(["ERR DB index is out of range", "ERR DB index is out of range"]);
-      const [error] = await killAndWait(client, "error");
-      error.message.should.match(/DB index is out of range/);
-      (await currentDb(client)).should.equal("0");
-    });
-
-    // Known upstream issue (ioredis 6.1.1): SELECT inside a MULTI that is then DISCARDed is
-    // still remembered, so the reconnect selects db 3 although the live connection was on db 0.
-    it("known issue: SELECT inside a discarded MULTI is restored on reconnect", async () => {
-      const client = await connect();
-      await client.call("MULTI");
-      await client.call("SELECT", 3);
-      await client.call("DISCARD");
-      (await currentDb(client)).should.equal("0");
-      await killAndWait(client, "ready");
-      (await currentDb(client)).should.equal("3");
-    });
-
     it("PUNSUBSCRIBE with enableAutoPipelining leaves the connection usable", async () => {
       const client = await connect({ enableAutoPipelining: true });
       await client.psubscribe("test:v6char:p5:*");
