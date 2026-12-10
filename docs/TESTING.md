@@ -38,7 +38,7 @@ parse is a violation. The comment must be on the same or the previous line.
 Shell scripts, workflow files (`.github/workflows`) and Compose files get a line check for
 `sleep` (A2 only). The exemption there is `# async-style: <reason>`.
 
-CI runs the check on `redis.js`, `lib`, `scripts`, `.github`, `test/deployments` and the new
+CI runs the check on `redis.js`, `redis.html`, `resources`, `lib`, `scripts`, `.github`, `test/deployments` and the new
 harness files. Test the check itself with `node --test scripts/check-async-style.test.js`.
 
 ## Test tiers
@@ -234,7 +234,6 @@ Node behavior and lifecycle:
 - `redis_command_spec.js` — `redis-command`: basic SET/GET/DEL round-trip
 - `redis_status_spec.js` — `node.status` and shutdown across all node types
 - `redis_lua_conn_spec.js` — Lua connection isolation across config nodes
-- `redis_lua_ui_spec.js` — Lua editor/library UI; static HTML parse, needs no Redis
 - `redis_credentials_spec.js` — `redis-config` secret merge from the `secrets` credential; constructor-only (no Redis) plus a guarded end-to-end auth case in the auth stage
 - `deployment_bad_port_spec.js` — unreachable-host port helper: loud failure when `REDIS_BAD_PORT` is reachable, auto-pick when default 6399 is occupied (no Redis needed)
 
@@ -331,6 +330,30 @@ Browser editor coverage:
 - `test/playwright/redis-editor.spec.js` — real Node-RED editor tests
 - `test/playwright/helpers/node-red-editor.js` — Node-RED editor launch and interaction helpers
 - `test/deployments/playwright-editor/` — Docker Compose deployment used by `npm run test:playwright`
+
+### Editor coverage gate
+
+After the Playwright run, run `npm run test:playwright:coverage`. Each Playwright test records
+V8 coverage of `resources/redis-editor.js` in `test-results/editor-coverage/`. The check script
+merges the files with `v8-to-istanbul`. It fails when lines are below 85 %. It also fails when
+no entry matches the scoped resource URL, the recorded source differs from the current file, or
+the entry has no ranges. A self-check, `test/playwright/check-editor-coverage.test.js`, covers
+these failures and runs first. CI runs both steps in the editor job.
+
+Last result: 94.8 % lines. The 423-line `COMMANDS` array is part of the total. Uncovered ranges
+and reasons:
+
+- Lines 29-30, 44: Sentinel primary password split and non-object options.
+- Lines 62-67: merge of `password` and `sentinelPassword` into Sentinel options. The tests
+  cover the array, AWS, and single-password paths.
+- Lines 48-49: guard branch for empty secrets. Lines 81-82: invalid JSON in `parseSecrets`.
+  Lines 87-88: the empty-value fallback of `asNumber`. They have no editor trigger.
+- Lines 110-115: plain `host:port` parse. The tests use the bracketed IPv6 form.
+- Lines 123-130: `formatEndpoint` branches. Lines 135-136: the array guard of
+  `cleanKnownSingleKeys`. The AWS step does not reach them.
+- Lines 176-177: copy of extra option keys in `cleanKnownSentinelKeys`.
+- Lines 639-640: switch back to Script mode with a pristine Function template.
+- Lines 705-706: the `module.exports` guard. It runs in Node, not in the browser.
 
 ## How the tests work
 

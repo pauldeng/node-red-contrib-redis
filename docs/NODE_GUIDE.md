@@ -41,7 +41,7 @@ Key implementation points:
   as `{path, username?, password?, db?}`; switching back to TCP drops the saved `path`
   because ioredis gives `path` precedence over `host`/`port`. No runtime or saved-flow schema
   change was needed — ioredis already accepts `{path: "..."}` in `new Redis(options)`.
-  `cleanKnownSingleKeys` in `redis.html` now also strips `path` and `family` so a transport
+  `cleanKnownSingleKeys` in `resources/redis-editor.js` now also strips `path` and `family` so a transport
   switch never leaves a stale key behind. A non-empty path is required before testing or
   saving; an absolute path is recommended but not enforced — a relative path is a soft warning,
   not an error. Existing TCP `family` options are retained when the editor opens or the
@@ -222,8 +222,8 @@ It still accepts any command name, suggested or not — including newer Redis co
 `TOPK.*`, `TDIGEST.*`, `TS.*`, `FT.ALIASLIST`) — via the same generic `client.call(command,
 ...)` dispatch. `redis_8_10_commands_spec.js` also runs a full-coverage check against a live
 Redis 8.10's `COMMAND LIST` (every supported command is either suggested or in the exclusion
-list, and nothing suggested is unsupported); a cheap no-Redis spot check of representative
-entries lives in `redis_lua_ui_spec.js`.
+list, and nothing suggested is unsupported). The array lives in `../resources/redis-editor.js`.
+A Playwright test checks that the editor renders exactly that array.
 
 Redis 8.10 adds a seventh element to each **SLOWLOG GET** entry: the original command's total
 argument count. Redis may truncate the argument array stored in the fourth element, so the new
@@ -290,7 +290,7 @@ Critical editor behaviors:
 
 Read before editing:
 
-- `../test/redis_lua_ui_spec.js`
+- `../test/playwright/redis-editor.spec.js` (Lua editor and Library save/open)
 - `../test/redis_status_spec.js`
 
 ## `redis-instance`

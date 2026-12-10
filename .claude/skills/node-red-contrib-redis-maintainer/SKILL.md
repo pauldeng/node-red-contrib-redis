@@ -42,7 +42,7 @@ Core files:
 
 - node behavior/lifecycle: `test/redis_in_spec.js`, `test/redis_out_spec.js`,
   `test/redis_command_spec.js`, `test/redis_status_spec.js`,
-  `test/redis_lua_conn_spec.js`, `test/redis_lua_ui_spec.js` (static HTML parse, no Redis needed),
+  `test/redis_lua_conn_spec.js`, `test/playwright/redis-editor.spec.js` (Lua editor and Library save/open),
   `test/redis_credentials_spec.js` (secret merge from the `secrets` credential),
   `test/deployment_bad_port_spec.js` (unreachable-host port helper; no Redis needed)
 - command families, all driving `redis-command`: `test/bit_commands_spec.js`,
@@ -169,7 +169,6 @@ If the feature changes user configuration:
 
 Always read:
 
-- `test/redis_lua_ui_spec.js`
 - `test/playwright/redis-editor.spec.js`
 
 Be careful with:

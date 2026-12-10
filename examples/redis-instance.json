@@ -1,0 +1,76 @@
+[
+  {
+    "id": "redis_instance_tab",
+    "type": "tab",
+    "label": "Redis instance",
+    "disabled": false,
+    "info": "The redis-instance node stores the ioredis client in global context. The function node reads it with global.get(\"redisExample\"). If the default context store is file-backed, the node stores the client in a memory store. Then the function must call global.get(\"redisExample\", \"<memory store name>\"). The code below uses the default store. Click the inject button to run SET and GET. The Debug sidebar shows the value."
+  },
+  {
+    "id": "redis_instance_config",
+    "type": "redis-config",
+    "name": "Local Redis",
+    "options": "{}",
+    "cluster": false,
+    "optionsType": "json"
+  },
+  {
+    "id": "redis_instance_node",
+    "type": "redis-instance",
+    "z": "redis_instance_tab",
+    "server": "redis_instance_config",
+    "name": "",
+    "topic": "redisExample",
+    "location": "global",
+    "x": 150,
+    "y": 60
+  },
+  {
+    "id": "redis_instance_inject",
+    "type": "inject",
+    "z": "redis_instance_tab",
+    "name": "Run SET and GET",
+    "props": [],
+    "repeat": "",
+    "crontab": "",
+    "once": false,
+    "onceDelay": 0.1,
+    "topic": "",
+    "x": 160,
+    "y": 140,
+    "wires": [["redis_instance_function"]]
+  },
+  {
+    "id": "redis_instance_function",
+    "type": "function",
+    "z": "redis_instance_tab",
+    "name": "Use the client",
+    "func": "const redis = global.get(\"redisExample\");\nif (!redis) {\n    node.error(\"Redis client not ready\", msg);\n    return null;\n}\nawait redis.set(\"example:instance\", \"hello\");\nmsg.payload = await redis.get(\"example:instance\");\nreturn msg;",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 380,
+    "y": 140,
+    "wires": [["redis_instance_debug"]]
+  },
+  {
+    "id": "redis_instance_debug",
+    "type": "debug",
+    "z": "redis_instance_tab",
+    "name": "Redis value",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto",
+    "x": 590,
+    "y": 140,
+    "wires": []
+  }
+]

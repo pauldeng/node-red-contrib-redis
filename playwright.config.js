@@ -2,6 +2,7 @@
 
 module.exports = {
   testDir: "test/playwright",
+  testMatch: "**/*.spec.js",
   timeout: 45000,
   fullyParallel: false,
   workers: 1,

@@ -46,6 +46,11 @@ All notable changes to this project are documented here. This project follows
 
 ### Added
 
+- Add `examples/redis-instance.json`. It stores the client in global context. A function node
+  uses it.
+- The editor code is now in `resources/redis-editor.js`. `redis.html` loads it with a script
+  tag. The package includes the new `resources` folder.
+- Password inputs in the `redis-config` editor now have `autocomplete="new-password"`.
 - The `redis-command` suggestion list includes the 14 commands that Redis 8.12 adds:
   `BITRANGEINTARRAY`, `BZMOVE`, `SADDEX`, `SEXPIRE`, `SEXPIREAT`, `SEXPIRETIME`, `SPERSIST`,
   `SPEXPIRE`, `SPEXPIREAT`, `SPEXPIRETIME`, `SPTTL`, `STTL`, `ZMOVE`, `ZMOVEMEMBER`.

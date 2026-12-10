@@ -111,7 +111,7 @@ behavior: blocking `redis-in` intentionally force-disconnects instead of sending
 
 ## Lua Library UI
 
-Lua editor/library behavior is guarded by `test/redis_lua_ui_spec.js`.
+Lua editor/library behavior is guarded by `test/playwright/redis-editor.spec.js`.
 
 Symptoms:
 

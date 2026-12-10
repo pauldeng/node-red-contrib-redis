@@ -35,7 +35,7 @@ jobs:
       - run: npm install -g --ignore-scripts npm@${{ matrix.npm }}
       - run: npm ci
       - run: npx prettier --check .
-      - run: npm run check:async-style -- redis.js lib scripts .github test/deployments test/helpers/node-red.js test/helpers/flows.js test/harness_pilot_spec.js
+      - run: npm run check:async-style -- redis.js redis.html resources lib scripts .github test/deployments test/helpers/node-red.js test/helpers/flows.js test/harness_pilot_spec.js
       - run: node --test scripts/check-async-style.test.js
       - run: npm audit --omit=dev
       - name: Pack and check the package contents
@@ -95,6 +95,7 @@ jobs:
       - run: npm ci
       - run: npx playwright install --with-deps chromium
       - run: npm run test:playwright
+      - run: npm run test:playwright:coverage
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
