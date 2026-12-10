@@ -1,4 +1,5 @@
 const { describe, it, beforeEach, afterEach } = require("node:test");
+const { on } = require("node:events");
 var helper = require("node-red-node-test-helper");
 var redisNode = require("../redis.js");
 var deployment = require("./helpers/deployment");
@@ -457,6 +458,73 @@ describe("redis-command node", () => {
         String(cmd.error.firstCall.args[0]).should.match(/Params.*JSON/i);
       }
     );
+
+    it(
+      "ignores malformed configured Params when the message payload supplies the arguments",
+      { timeout: 5000 },
+      async function () {
+        const key = "test:command:argh:malformed-params-payload";
+        await helper.load(redisNode, makeCmdFlow("SET", key, "{not valid json"));
+        const cmd = helper.getNode("cmd");
+        const inputs = on(helper.getNode("cmd-helper"), "input", {
+          signal: AbortSignal.timeout(3000),
+        });
+
+        cmd.receive({ topic: key, payload: "from-payload" });
+        for await (const [msg] of inputs) {
+          msg.should.be.ok();
+          break;
+        }
+
+        cmd.error.callCount.should.equal(0);
+        const probe = deployment.directRedis();
+        try {
+          (await probe.get(key)).should.equal("from-payload");
+        } finally {
+          await probe.del(key);
+          probe.disconnect();
+        }
+      }
+    );
+
+    // R13: SELECT on the shared connection changes the database for every node on the config.
+    const SELECT_WARNING = /SELECT changes the database for every node that uses this Redis config/;
+    async function selectTwice(command, block) {
+      const flow = makeCmdFlow(command, "", "[0]");
+      flow[1].block = block;
+      await helper.load(redisNode, flow);
+      const cmd = helper.getNode("cmd");
+      const sink = helper.getNode("cmd-helper");
+      const replies = [];
+      for (let i = 0; i < 2; i++) {
+        const inputs = on(sink, "input", { signal: AbortSignal.timeout(3000) });
+        cmd.receive({});
+        for await (const [msg] of inputs) {
+          replies.push(msg.payload);
+          break;
+        }
+      }
+      return { cmd, replies };
+    }
+
+    ["SELECT", "select"].forEach(function (command) {
+      it(
+        "warns one time per node when a shared-connection redis-command sends " + command,
+        { timeout: 5000 },
+        async function () {
+          const { cmd, replies } = await selectTwice(command, false);
+          replies.should.eql(["OK", "OK"]);
+          cmd.warn.callCount.should.equal(1);
+          String(cmd.warn.firstCall.args[0]).should.match(SELECT_WARNING);
+        }
+      );
+    });
+
+    it("does not warn about SELECT in Block mode", { timeout: 5000 }, async function () {
+      const { cmd, replies } = await selectTwice("SELECT", true);
+      replies.should.eql(["OK", "OK"]);
+      cmd.warn.callCount.should.equal(0);
+    });
 
     // ioredis registers the HSET/MSET field-value argument transform under the exact
     // lowercase command name (ioredis Command.js). The editor now saves/suggests uppercase

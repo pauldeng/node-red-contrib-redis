@@ -130,6 +130,34 @@ test.describe("Node-RED Redis editor", () => {
     });
   });
 
+  test("redis-config Test connection shows a fixed diagnostic and never a password", async ({
+    page,
+  }) => {
+    const secret = "pw-secret-playwright-91c";
+    nodeRed = await startNodeRed(noauthOptions());
+    await openEditor(page, nodeRed.url);
+    await openRedisConfig(page);
+
+    const row = page.locator("#redis-config-tab-connection .redis-config-test-row");
+    const message = row.locator(".redis-config-test-message");
+
+    await test.step("success shows PONG and the event names", async () => {
+      await useJsonSingleConnection(page);
+      await expect(message).toHaveClass(/redis-config-success/);
+      await expect(message).toHaveAttribute("title", /ready @\d+ms/);
+    });
+
+    await test.step("failure shows a fixed message without the password", async () => {
+      await setInputValue(page, "#redis-config-single-port", "1");
+      await setInputValue(page, "#redis-config-single-password", secret);
+      await row.locator(".redis-config-test-button").click();
+      await expect(message).toContainText("Connection refused", { timeout: 15000 });
+      await expect(message).toHaveClass(/redis-config-error/);
+      expect(await message.textContent()).not.toContain(secret);
+      expect((await message.getAttribute("title")) || "").not.toContain(secret);
+    });
+  });
+
   test("redis-config stores credentials separately for TCP and Unix transports", async ({
     page,
   }) => {

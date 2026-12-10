@@ -837,4 +837,61 @@ describe("redis-out node", () => {
       }
     }
   );
+
+  // R5: an object payload with many fields is flattened in linear time and keeps its order.
+  it(
+    "xadd — flattens an object payload with many fields into one entry",
+    { timeout: 8000 },
+    async function () {
+      const key = "test:out:xadd:wide";
+      const FIELDS = 5000;
+      const wide = {};
+      for (let i = 0; i < FIELDS; i++) {
+        wide["f" + i] = "v" + i;
+      }
+      await helper.load(redisNode, makeOutFlow("xadd", key, false));
+      const out = helper.getNode("out");
+      const c = direct();
+      try {
+        await c.del(key);
+        out.receive({ payload: wide });
+        const [[, entries]] = await c.xread("BLOCK", 3000, "STREAMS", key, "0");
+        const [, fields] = entries[0];
+        fields.length.should.equal(FIELDS * 2);
+        fields.slice(0, 4).should.eql(["f0", "v0", "f1", "v1"]);
+        fields.slice(-2).should.eql(["f" + (FIELDS - 1), "v" + (FIELDS - 1)]);
+      } finally {
+        await c.del(key);
+        c.disconnect();
+      }
+    }
+  );
+
+  // R6: a missing topic is not rejected; ioredis sends the empty key, a valid Redis key.
+  [
+    { label: "omitted", msg: { payload: "x" } },
+    { label: "null", msg: { payload: "x", topic: null } },
+  ].forEach(function ({ label, msg }) {
+    it(
+      "rpush — msg.topic " + label + " with no node topic writes to the empty key",
+      {
+        timeout: 8000,
+      },
+      async function () {
+        await helper.load(redisNode, makeOutFlow("rpush", undefined, false));
+        const out = helper.getNode("out");
+        const c = direct();
+        try {
+          await c.del("");
+          out.receive(Object.assign({}, msg));
+          const reply = await c.blpop("", 3);
+          reply.should.eql(["", "x"]);
+          out.error.callCount.should.equal(0);
+        } finally {
+          await c.del("");
+          c.disconnect();
+        }
+      }
+    );
+  });
 });

@@ -1,5 +1,6 @@
 "use strict";
 
+const assert = require("assert");
 const { describe, it, beforeEach, afterEach } = require("node:test");
 const helper = require("node-red-node-test-helper");
 const Redis = require("ioredis");
@@ -234,6 +235,28 @@ async function loadScriptOnSentinel(script) {
 }
 
 describeSentinel("Redis Sentinel auth deployment", () => {
+  it(
+    "redis-config's connection test discovers the primary and verifies its role with ROLE",
+    { timeout: 15000 },
+    async function () {
+      await helper.load(redisNode, [sentinelConfigNode()]);
+      const res = await helper
+        .request()
+        .post("/redis-config/test")
+        .send({
+          id: "config1",
+          cluster: false,
+          optionsType: "json",
+          options: JSON.stringify(sentinelOptions()),
+        })
+        .expect(200);
+      assert.strictEqual(res.body.success, true);
+      assert.strictEqual(res.body.response, "PONG");
+      assert.strictEqual(res.body.roleVerified, true);
+      assert.ok(res.body.durationMs < 11000);
+    }
+  );
+
   beforeEach(function (t, done) {
     helper.startServer(done);
   });

@@ -972,6 +972,15 @@
         };
       }
 
+      // The route returns event names with times only (no options, no error text).
+      function formatTestEvents(events) {
+        return (events || [])
+          .map(function (e) {
+            return e.event + " @" + e.atMs + "ms";
+          })
+          .join("\n");
+      }
+
       function runConnectionTest(target) {
         var payload = buildConnectionTestPayload(target);
         if (!payload) {
@@ -985,19 +994,17 @@
           contentType: "application/json; charset=utf-8",
           dataType: "json",
           success: function (result) {
-            console.log("redis-config test connection result", result);
-            setTestMessage(
-              target,
-              "success",
-              (result.message || "Connection test passed") + " (" + result.durationMs + "ms)",
-              JSON.stringify(result.log || [], null, 2)
-            );
+            var message =
+              (result.message || "Connection test passed") + " (" + result.durationMs + "ms)";
+            if (result.roleVerified === false) {
+              message += ", connected, role not verified";
+            }
+            setTestMessage(target, "success", message, formatTestEvents(result.events));
           },
           error: function (jqXHR, _textStatus, errorThrown) {
             var result = jqXHR.responseJSON || {};
             var message = result.message || errorThrown || "Connection test failed";
-            console.error("redis-config test connection failed", result);
-            setTestMessage(target, "error", message, JSON.stringify(result, null, 2));
+            setTestMessage(target, "error", message, formatTestEvents(result.events));
           },
         });
       }
@@ -1386,8 +1393,16 @@
         <dd>
             Runs a full temporary connection cycle using the current form values: create the
             Redis client, connect, send <code>PING</code>, expect <code>PONG</code>, then
-            disconnect with <code>QUIT</code>. The result is shown next to the button. Failures
-            are logged with verbose connection details in the runtime console and Debug sidebar.
+            disconnect with <code>QUIT</code>. The result is shown next to the button; hover it
+            for the connection event names and times. The result and the runtime log hold only a
+            fixed message and an error code (for example <code>ECONNREFUSED</code>), never
+            options, passwords, or error text from the server. A failure is logged with
+            <code>[env:NAME]</code> or <code>inline JSON</code> as the options source. The test
+            always ends within 10 seconds: it caps <code>connectTimeout</code>,
+            <code>commandTimeout</code>, and the sentinel and cluster timeouts, and it never
+            retries. For a Sentinel config the test also sends <code>ROLE</code> and compares it
+            with the requested <code>role</code>; a mismatch fails, and when <code>ROLE</code> is
+            not available the result says "connected, role not verified".
             When <strong>Environment variable</strong> is selected, the test resolves that
             variable first and reports an error if it is not set.
         </dd>
@@ -1468,6 +1483,14 @@
             <code>password</code> in <strong>ConnString</strong>. If the Sentinel endpoints
             themselves require authentication or TLS, use <code>sentinelUsername</code>,
             <code>sentinelPassword</code>, and <code>sentinelTLS</code>.
+        </dd>
+        <dt>Maintenance notifications</dt>
+        <dd>
+            ioredis 6.1 pauses writes during a server maintenance handoff. With
+            <code>"enableOfflineQueue": false</code> that rejects writes while the client is
+            ready, so this node sets <code>"maintNotifications": "disabled"</code> unless the
+            options already contain a <code>maintNotifications</code> value. Set it yourself
+            (for example <code>"auto"</code>) to opt in.
         </dd>
     </dl>
 </script>
@@ -1592,6 +1615,8 @@
 <script type="text/x-red" data-help-name="redis-in">
   <p>Listens to Redis and emits a message for every value received. The node opens a
   dedicated connection that stays alive until the flow is stopped or redeployed.</p>
+  <p>SUBSCRIBE and PSUBSCRIBE show a <em>subscribed</em> status after Redis accepts the
+  subscription.</p>
   <p>Blocking inputs (BLPOP/BRPOP/BZPOPMIN/BZPOPMAX/XREADGROUP) auto-recover: if a command
   fails or the connection drops, the node logs a warning, shows a <em>retrying</em> status,
   and retries with capped backoff. The consumer stops only when the flow is stopped or
@@ -1610,6 +1635,10 @@
       <dd><em>XREADGROUP only.</em> The stream key the entry was read from.</dd>
       <dt>messageId <span class="property-type">string</span></dt>
       <dd><em>XREADGROUP only.</em> The stream entry ID, e.g. <code>1718000000000-0</code>.</dd>
+      <dt>deleted <span class="property-type">boolean</span></dt>
+      <dd><em>XREADGROUP only, replay only.</em> <code>true</code> when the entry is still
+          pending for the consumer but was deleted from the stream. <code>msg.payload</code>
+          is then <code>null</code>. Acknowledge it with <code>XACK</code>.</dd>
   </dl>
 
   <h3>Properties</h3>
@@ -1628,8 +1657,10 @@
       <dd>A unique name for this consumer within the group. Multiple nodes in the same
           group with different consumer names share the stream workload.</dd>
       <dt>Timeout <span class="property-type">seconds · BLPOP / BRPOP / BZPOPMIN / BZPOPMAX only</span></dt>
-      <dd>How long to block waiting for data. <code>0</code> blocks indefinitely.
-          Ignored for pub/sub and stream commands.</dd>
+      <dd>How long to block waiting for data. <code>0</code> blocks indefinitely, and an empty
+          field means <code>0</code>. A fraction such as <code>0.5</code> is valid. A negative
+          or non-numeric value shows an <em>invalid timeout</em> status and the node does not
+          start. Ignored for pub/sub and stream commands.</dd>
       <dt>Parse payload from JSON Object</dt>
       <dd>When enabled the node calls <code>JSON.parse()</code> on the received string.
           If parsing fails the raw string is forwarded unchanged.</dd>
@@ -1715,7 +1746,11 @@
       <li><strong>Topic format:</strong> <code>&lt;stream-key&gt;:&gt;</code><br>
           The stream key and start ID are separated by the <em>last</em> <code>:</code>,
           so the stream key itself may contain colons (e.g. <code>app:events:log:&gt;</code>).
-          Use <code>&gt;</code> as the ID to receive only undelivered messages.</li>
+          Use <code>&gt;</code> as the ID to receive only undelivered messages.
+          Any other ID (for example <code>0</code>) first replays this consumer&rsquo;s pending
+          entries after that ID, 100 at a time, then the node follows with <code>&gt;</code>.
+          Acknowledge each entry with <code>XACK</code> after processing, or the next deploy
+          replays it. The node reads with <code>COUNT 100</code>.</li>
       <li><strong>Group:</strong> consumer group name (must exist before the node starts)</li>
       <li><strong>Consumer:</strong> this consumer&rsquo;s name within the group</li>
       <li><strong>Output (Parse JSON on):</strong> <code>msg.stream</code> = stream key &nbsp;|&nbsp;
@@ -2470,6 +2505,12 @@
           shutdown so an indefinite block cannot delay redeploy.</dd>
   </dl>
 
+  <h3>SELECT</h3>
+  <p><code>SELECT</code> on the shared connection changes the database for every node that
+  uses the same Redis config, and the change survives a reconnect. The command still runs, and
+  the node logs one warning for each deploy. Use the <strong>db</strong> option of the config
+  node, or check <strong>Block Commands</strong>, to give one node its own database.</p>
+
   <h3>How arguments are assembled</h3>
   <p>The final Redis call is <strong>Command</strong> + <strong>Topic/Key</strong> (if set) +
   the payload/Params arguments (if any). <code>msg.payload</code> is explicit whenever it is
@@ -3002,6 +3043,14 @@
   <ul>
       <li>The client is placed in context when the node deploys and removed when
           the flow stops. Always guard against <code>null</code> before use.</li>
+      <li>The client holds the Redis passwords, so the node never stores it in a
+          <code>localfilesystem</code> context store. It picks the store as Node-RED does
+          (the default store, or the store named by a <code>#:(store)::</code> prefix in
+          the topic). If the default is file-backed, it uses the first built-in
+          <code>memory</code> store; read the client with
+          <code>flow.get("&lt;topic&gt;", "&lt;store&gt;")</code>. With no memory store, or a
+          file-backed topic prefix, the node shows a red status and does not store the client.
+          Custom stores are used as configured; a persistent custom store is your choice.</li>
       <li>Each <em>redis-instance</em> node stores its own ioredis client in context.
           Avoid using blocking commands (<code>BLPOP</code>, <code>BRPOP</code>, etc.)
           on that stored client unless it is dedicated to that blocking workflow.</li>

@@ -22,14 +22,41 @@ All notable changes to this project are documented here. This project follows
   `client.call("SELECT", n)` on the `redis-instance` client. 3.x went back to the configured
   `db` after a reconnect. Set the database with the `db` option of the config node, or use a
   second config node.
+- **`redis-in` `xreadgroup` replays the pending list when the Topic id is not `>`.** For
+  example `stream:0` now sends each pending entry of the consumer once, 100 at a time, then
+  follows new entries with `>`. Before, the node sent the same pending entries again and
+  again without a pause. An entry that was deleted from the stream goes out with
+  `payload: null` and `deleted: true`. Add `XACK` after the processing (the stream example
+  shows it); an unacknowledged entry is replayed on the next deploy.
+- **`redis-in` `xreadgroup` reads with `COUNT 100`.** Competing consumers of one group now
+  share a backlog in batches of 100. One consumer needs no change.
+- **`redis-instance` does not store its client in a `localfilesystem` context store.** The
+  client holds the merged Redis passwords, and Node-RED would write them to disk. The node
+  resolves the store as Node-RED does. With a file-backed default store, it uses the first
+  built-in memory store. With no memory store, it shows a red status and an error. A topic
+  qualifier (`#:(name)::key`) that resolves to a file-backed store is refused too. Custom stores
+  are used as resolved. Migration: add a memory store to `contextStorage` and read the client
+  with `flow.get("<key>", "<store>")`. Remove a disk qualifier from the topic. Delete a client
+  key that 3.x already wrote to a file store, because it stays on disk until you delete it.
+- **The `redis-config` Test connection route returns a fixed diagnostic.** The HTTP response
+  and the Node-RED log hold only `success`, `code`, a fixed `message`, `response` (`"PONG"`),
+  `roleVerified` (Sentinel), `durationMs`, and event names with times. The `options`, `error`,
+  and `log` fields are removed, so no password, URI, or server error text can leak. Only the
+  editor of this package reads the route.
 
 ### Added
 
 - The `redis-command` suggestion list includes the 14 commands that Redis 8.12 adds:
   `BITRANGEINTARRAY`, `BZMOVE`, `SADDEX`, `SEXPIRE`, `SEXPIREAT`, `SEXPIRETIME`, `SPERSIST`,
   `SPEXPIRE`, `SPEXPIREAT`, `SPEXPIRETIME`, `SPTTL`, `STTL`, `ZMOVE`, `ZMOVEMEMBER`.
+- `redis-in` `subscribe` and `psubscribe` show a `subscribed` status after Redis accepts the
+  subscription.
 - The help text lists `BZMOVE` as a blocking command. Use Block mode with it.
 - `BLESS` is not in the list because its `SET` and `CLEAR` subcommands are dangerous.
+- `redis-command` warns one time for each node and deploy when a node on the shared
+  connection sends `SELECT`, because the command changes the database for every node on that
+  Redis config. The command still runs. Block mode does not warn. The help text gives the
+  alternatives.
 
 ### Changes
 
@@ -40,11 +67,39 @@ All notable changes to this project are documented here. This project follows
   connection options to get exact strings.
 - Redis 8.12 adds an eighth element to each `SLOWLOG GET` entry. `redis-command` returns the
   server reply without a change.
+- `redis-command` parses its configured Params one time, when the node starts. A parse error
+  still appears only when a message uses Params.
+- The test connection ends within 10 seconds in every topology. It caps `connectTimeout`,
+  `commandTimeout`, `sentinelCommandTimeout`, `disconnectTimeout`, and `slotsRefreshTimeout`,
+  and it does not retry.
+- A Sentinel test sends `ROLE` and fails when the role is not the requested role. The editor
+  shows "connected, role not verified" when `ROLE` is not available.
+- With `enableOfflineQueue: false` and no `maintNotifications` value, the connection sets
+  `maintNotifications: "disabled"`. This keeps the 3.x behavior on ioredis 6.1. Set
+  `maintNotifications` yourself to use maintenance notifications.
 
 ### Fixed
 
+- `redis-in` sends no message and sets no status after the node closed, also when a reply
+  arrives late.
+- `redis-in` `xreadgroup` with an invalid or absent Topic reports the error before it opens a
+  connection. Before, an absent Topic threw a `TypeError` and an invalid one kept a connection.
+- `redis-in` blocking commands treat an absent Timeout as `0`. A negative or non-numeric
+  Timeout shows an `invalid timeout` status. Before, an absent Timeout made every command
+  fail and retry without end.
+- The retry backoff of `redis-in` uses a cancellable timer, and close stops it at once.
 - `redis-in` `xreadgroup` works with `replyMapping: "resp3"` in the connection options.
   Before, the node did not read the object reply and sent no messages.
+- `redis-lua-script` starts no recovery and reports no status or error after it closes. An
+  input that arrives during close fails with "redis-lua-script node is closed". A
+  `FUNCTION LOAD` or `SCRIPT LOAD` that finishes after close is ignored.
+- `redis-out` `xadd` flattens a large object payload in linear time.
+- `redis-instance` clears its context key on close only when the key holds its own client. A
+  partial redeploy does not remove the client of another instance.
+- Close stays bounded (2 seconds) when `QUIT` stalls on a half-open connection, also with a
+  large `disconnectTimeout`.
+- An invalid JSON options value or an invalid environment variable name does not show part of
+  the value in an error message.
 
 ## [3.0.0] - 2026-08-09
 

@@ -152,6 +152,14 @@ If a command fails with a sandbox or permission error, do not work around it wit
 destructive commands. Ask for explicit permission or use the narrowest approved command
 needed for the task.
 
+## Test Connection Output
+
+The `redis-config` Test connection route and its log line hold only a fixed message and an error
+code, so no secret reaches the editor, the log, or the Debug sidebar. Two outputs are out of
+that scope: raw process stderr from ioredis (for example its ready-check `console.warn`, which
+quotes the server error), and `DEBUG=ioredis:*` output. The operator turns the second on, and
+it applies to every client. Keep both off in shared environments.
+
 ## Where To Look Next
 
 - Runtime/editor behavior: `docs/NODE_GUIDE.md`

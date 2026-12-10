@@ -9,7 +9,8 @@ const {
   waitForSubscription: waitForRedisSubscription,
 } = require("./helpers/wait");
 const Redis = require("ioredis");
-const { on, once } = require("node:events");
+const { EventEmitter, on, once } = require("node:events");
+const { setImmediate: yieldToLoop } = require("node:timers/promises");
 
 helper.init(require.resolve("node-red"));
 
@@ -1233,6 +1234,9 @@ describe("redis-in node", () => {
         return Promise.reject(new Error("Connection is closed."));
       };
 
+      const rejections = [];
+      const onRejection = (err) => rejections.push(err);
+      process.on("unhandledRejection", onRejection);
       try {
         await helper.load(redisNode, makeInFlow("blpop", "test:in:recover:close", false));
         const inNode = helper.getNode("in");
@@ -1240,9 +1244,241 @@ describe("redis-in node", () => {
         // rather than guessing how long that takes.
         await waitForStatus(inNode, (s) => s.fill === "yellow" && s.text === "retrying");
         await helper.unload();
+        // Rejections surface after the microtask queue drains; one macrotask turn is enough.
+        await yieldToLoop();
+        rejections.should.eql([]);
       } finally {
+        process.removeListener("unhandledRejection", onRejection);
         Redis.prototype.blpop = originalBlpop;
       }
     }
   );
+
+  // Replaces a Redis.prototype method with one that records its arguments, emits "called",
+  // and then waits (no reply) until abort() or release(reply). Returns the controls.
+  function stubCommand(method) {
+    const original = Redis.prototype[method];
+    const ee = new EventEmitter();
+    const controller = new AbortController();
+    const calls = [];
+    Redis.prototype[method] = async function (...args) {
+      calls.push(args);
+      ee.emit("called", args);
+      const [reply] = await once(ee, "release", { signal: controller.signal });
+      return reply;
+    };
+    return {
+      ee,
+      calls,
+      // Resolves once the stub has been called (it may already have been called).
+      async called() {
+        if (calls.length === 0) {
+          await once(ee, "called", { signal: AbortSignal.timeout(5000) });
+        }
+      },
+      restore() {
+        controller.abort();
+        Redis.prototype[method] = original;
+      },
+    };
+  }
+
+  async function statusSeen(node, text) {
+    if (node.status.args.some(([s]) => s && s.text === text)) {
+      return;
+    }
+    await waitForStatus(node, (s) => s.text === text, 3000);
+  }
+
+  // ── R1/R2/R3 xreadgroup replay, COUNT, late completion ─────────────────
+
+  it(
+    "xreadgroup — replays the pending list in batches, then follows new entries with >",
+    { timeout: 15000 },
+    async function () {
+      const STREAM = "testinxrg:replay";
+      const GROUP = "grpreplay";
+      const c = direct();
+      try {
+        await c.del(STREAM);
+        await c.xgroup("CREATE", STREAM, GROUP, "0", "MKSTREAM");
+        const ids = [];
+        for (let i = 0; i < 250; i++) {
+          ids.push(await c.xadd(STREAM, "*", "n", String(i)));
+        }
+        await c.xreadgroup("GROUP", GROUP, "consumer-1", "STREAMS", STREAM, ">");
+        await c.xdel(STREAM, ids[10]);
+        await helper.load(
+          redisNode,
+          makeInFlow("xreadgroup", `${STREAM}:0`, true, {
+            timeout: 0,
+            groupname: GROUP,
+            consumername: "consumer-1",
+          })
+        );
+        const h = helper.getNode("h");
+        const got = [];
+        // Counts every delivery, also after the loop below stops reading.
+        let delivered = 0;
+        h.on("input", () => delivered++);
+        const signal = AbortSignal.timeout(10000);
+        let liveId;
+        for await (const [msg] of on(h, "input", { signal })) {
+          got.push(msg);
+          if (got.length === 250) {
+            liveId = await c.xadd(STREAM, "*", "n", "live");
+          }
+          if (got.length === 251) {
+            break;
+          }
+        }
+        got
+          .slice(0, 250)
+          .map((m) => m.messageId)
+          .should.eql(ids);
+        (got[10].payload === null).should.be.true();
+        got[10].deleted.should.be.true();
+        (got[9].deleted === undefined).should.be.true();
+        got[9].payload.n.should.equal("9");
+        got[250].messageId.should.equal(liveId);
+        got[250].payload.n.should.equal("live");
+        // No entry is sent a second time while the loop waits on ">".
+        await yieldToLoop();
+        delivered.should.equal(251);
+      } finally {
+        c.disconnect();
+      }
+    }
+  );
+
+  it("xreadgroup — reads with COUNT 100", { timeout: 8000 }, async function () {
+    const stub = stubCommand("xreadgroup");
+    try {
+      await helper.load(
+        redisNode,
+        makeInFlow("xreadgroup", "testinxrg:count:>", true, {
+          timeout: 0,
+          groupname: "g",
+          consumername: "c",
+        })
+      );
+      await stub.called();
+      const args = stub.calls[0];
+      args[args.indexOf("COUNT") + 1].should.equal(100);
+      args.slice(-2).should.eql(["testinxrg:count", ">"]);
+    } finally {
+      stub.restore();
+    }
+  });
+
+  [
+    ["xreadgroup", "testinxrg:late:>", { groupname: "g", consumername: "c" }],
+    ["blpop", "test:in:late", {}],
+  ].forEach(([command, topic, extra]) => {
+    it(
+      `${command} — does not send a reply that arrives after the node closed`,
+      { timeout: 8000 },
+      async function () {
+        const stub = stubCommand(command);
+        try {
+          await helper.load(redisNode, makeInFlow(command, topic, false, { timeout: 0, ...extra }));
+          const inNode = helper.getNode("in");
+          await stub.called();
+          await helper.unload();
+          const reply =
+            command === "blpop" ? [topic, "late"] : [["testinxrg:late", [["1-0", ["k", "v"]]]]];
+          stub.ee.emit("release", reply);
+          // One macrotask turn runs every pending microtask of the loop.
+          await yieldToLoop();
+          inNode.send.callCount.should.equal(0);
+          stub.calls.length.should.equal(1);
+        } finally {
+          stub.restore();
+        }
+      }
+    );
+  });
+
+  // ── R4 topic validation before connecting ──────────────────────────────
+
+  [
+    ["a topic without a separator", "no-colon-here"],
+    ["an absent topic", undefined],
+  ].forEach(([title, topic]) => {
+    it(`xreadgroup — ${title} fails without opening a connection`, async function () {
+      const originalConnect = Redis.prototype.connect;
+      let connects = 0;
+      Redis.prototype.connect = function (...args) {
+        connects += 1;
+        return originalConnect.apply(this, args);
+      };
+      try {
+        const flow = makeInFlow("xreadgroup", topic, true, { groupname: "g", consumername: "c" });
+        await helper.load(redisNode, flow);
+        const inNode = helper.getNode("in");
+        inNode.error.callCount.should.equal(1);
+        String(inNode.error.firstCall.args[0]).should.match(/Topic/);
+        inNode.status.lastCall.args[0].text.should.equal("invalid topic");
+        connects.should.equal(0);
+      } finally {
+        Redis.prototype.connect = originalConnect;
+      }
+    });
+  });
+
+  // ── R10 timeout validation ─────────────────────────────────────────────
+
+  [
+    ["absent", undefined, 0],
+    ["empty", "", 0],
+    ["0", 0, 0],
+    ["a fraction", "0.5", 0.5],
+  ].forEach(([title, timeout, expected]) => {
+    it(`blpop — timeout ${title} blocks with ${expected}`, { timeout: 8000 }, async function () {
+      const stub = stubCommand("blpop");
+      try {
+        const flow = makeInFlow("blpop", "test:in:timeout", false);
+        if (timeout === undefined) {
+          delete flow[1].timeout;
+        } else {
+          flow[1].timeout = timeout;
+        }
+        await helper.load(redisNode, flow);
+        await stub.called();
+        stub.calls[0].should.eql(["test:in:timeout", expected]);
+      } finally {
+        stub.restore();
+      }
+    });
+  });
+
+  ["abc", "-1"].forEach((timeout) => {
+    it(`blpop — invalid timeout "${timeout}" reports an error and does not loop`, async function () {
+      const stub = stubCommand("blpop");
+      try {
+        const flow = makeInFlow("blpop", "test:in:timeout", false, { timeout });
+        await helper.load(redisNode, flow);
+        const inNode = helper.getNode("in");
+        inNode.error.callCount.should.equal(1);
+        String(inNode.error.firstCall.args[0]).should.match(/timeout/i);
+        inNode.status.lastCall.args[0].text.should.equal("invalid timeout");
+        await yieldToLoop();
+        stub.calls.length.should.equal(0);
+      } finally {
+        stub.restore();
+      }
+    });
+  });
+
+  // ── subscribed status ──────────────────────────────────────────────────
+
+  [
+    ["subscribe", "test:in:status:ch"],
+    ["psubscribe", "test:in:status:*"],
+  ].forEach(([command, topic]) => {
+    it(`${command} — shows a subscribed status once SUBSCRIBE succeeded`, async function () {
+      await helper.load(redisNode, makeInFlow(command, topic, false, { timeout: 0 }));
+      await statusSeen(helper.getNode("in"), "subscribed");
+    });
+  });
 });

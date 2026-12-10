@@ -1,5 +1,7 @@
 "use strict";
 
+const assert = require("assert");
+const { on } = require("node:events");
 const { afterEach, beforeEach, describe, it } = require("node:test");
 const helper = require("node-red-node-test-helper");
 const Redis = require("ioredis");
@@ -115,6 +117,27 @@ async function runDirectClusterTransaction() {
 }
 
 describeCluster("Redis Cluster auth deployment", () => {
+  it(
+    "redis-config's connection test reaches the cluster through its startup nodes",
+    { timeout: 15000 },
+    async function () {
+      await helper.load(redisNode, [clusterConfigNode()]);
+      const res = await helper
+        .request()
+        .post("/redis-config/test")
+        .send({
+          id: "config1",
+          cluster: true,
+          optionsType: "json",
+          options: JSON.stringify(clusterNodes()),
+        })
+        .expect(200);
+      assert.strictEqual(res.body.success, true);
+      assert.strictEqual(res.body.response, "PONG");
+      assert.ok(res.body.durationMs < 11000);
+    }
+  );
+
   beforeEach((t, done) => {
     helper.startServer(done);
   });
@@ -570,6 +593,18 @@ describeCluster("Redis Cluster auth deployment", () => {
         "fn-value"
       );
 
+      // FUNCTION LOAD reached every primary, so an FCALL routed to any shard resolves.
+      const check = directCluster();
+      try {
+        await check.ping();
+        for (const master of check.nodes("master")) {
+          const libs = await master.function("list", "libraryname", "clusterlib");
+          assert.strictEqual(libs.length, 1, "library on " + master.options.port);
+        }
+      } finally {
+        check.disconnect();
+      }
+
       const cluster = directCluster();
       try {
         await cluster.set("test:cluster:{lua}:ro", "ro-value");
@@ -636,6 +671,61 @@ describeCluster("Redis Cluster auth deployment", () => {
       (
         await invoke(helper, "blk-fn", { payload: ["test:cluster:{lua}:blkfn", "f-value"] })
       ).should.equal("f-value");
+    }
+  );
+
+  it(
+    "fails the library load at once when one primary rejects and another stalls",
+    { timeout: 20000 },
+    async () => {
+      const user = process.env.REDIS_USERNAME;
+      const admin = directCluster();
+      await admin.ping();
+      const [rejecting, stalling] = admin.nodes("master");
+      // FUNCTION LOAD is node-local: deny it on one primary, and pause writes on the other.
+      await rejecting.call("ACL", "SETUSER", user, "-function|load");
+      await stalling.call("CLIENT", "PAUSE", "10000", "WRITE");
+      try {
+        const lib = [
+          "#!lua name=failfastlib",
+          "redis.register_function('failfastfn', function(keys, args) return 1 end)",
+        ].join("\n");
+        const flow = [
+          clusterConfigNode(),
+          {
+            id: "ff-node",
+            type: "redis-lua-script",
+            server: "config1",
+            name: "cluster-failfast",
+            mode: "function",
+            readonly: false,
+            keyval: 0,
+            func: lib,
+            fname: "failfastfn",
+            block: false,
+            wires: [],
+          },
+        ];
+        const started = Date.now();
+        await load(helper, redisNode, flow);
+        const node = helper.getNode("ff-node");
+        const loaded = (s) => s && s.text === "library not loaded";
+        if (!node.status.args.some(([s]) => loaded(s))) {
+          for await (const [status] of on(node, "call:status", {
+            signal: AbortSignal.timeout(5000),
+          })) {
+            if (loaded(status.args[0])) {
+              break;
+            }
+          }
+        }
+        // The stalled primary would hold the load for 10 s; the rejection ends it first.
+        assert.ok(Date.now() - started < 5000, "load failed before the stalled primary answered");
+      } finally {
+        await stalling.call("CLIENT", "UNPAUSE");
+        await rejecting.call("ACL", "SETUSER", user, "+function|load");
+        admin.disconnect();
+      }
     }
   );
 });

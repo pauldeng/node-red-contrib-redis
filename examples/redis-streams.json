@@ -94,7 +94,7 @@
     "consumername": "consumer-1",
     "x": 220,
     "y": 440,
-    "wires": [["cc10bc9deadcb007"]]
+    "wires": [["cc10bc9deadcb007", "cc10bc9deadcb008"]]
   },
   {
     "id": "cc10bc9deadcb007",
@@ -112,6 +112,37 @@
     "x": 450,
     "y": 440,
     "wires": []
+  },
+  {
+    "id": "cc10bc9deadcb008",
+    "type": "function",
+    "z": "cc00de2a9d051600",
+    "name": "Build XACK arguments",
+    "func": "// Acknowledge after processing so the entry leaves the pending list.\n// An entry that stays pending is not delivered again by the \">\" topic used here; set the Topic to a start ID such as app:tasks:queue:0 and it is replayed (with the same messageId) when the node deploys again.\nmsg.payload = [msg.stream, \"workers\", msg.messageId];\nreturn msg;",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 240,
+    "y": 500,
+    "wires": [["cc10bc9deadcb009"]]
+  },
+  {
+    "id": "cc10bc9deadcb009",
+    "type": "redis-command",
+    "z": "cc00de2a9d051600",
+    "server": "cc00055b7cab2800",
+    "command": "XACK",
+    "name": "XACK",
+    "topic": "",
+    "params": "[]",
+    "paramsType": "json",
+    "block": false,
+    "x": 450,
+    "y": 500,
+    "wires": [[]]
   },
   {
     "id": "cc00055b7cab2800",

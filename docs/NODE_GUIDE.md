@@ -24,6 +24,14 @@ Key implementation points:
 - the editor Test connection button posts the current form values to a runtime admin
   endpoint, creates a temporary client, connects, runs `PING`, expects `PONG`, and
   disconnects with `QUIT` without adding the client to the shared connection pool
+- the Test connection route answers with an allowlisted diagnostic only: `success`, `code`,
+  a fixed `message`, `response` (`"PONG"`), `roleVerified` (Sentinel), `durationMs`, and
+  `events` (names and times). It never returns options, error text, or a stack, and its log
+  line names the options source as `[env:NAME]` or `inline JSON`. It answers within 10 s: it caps
+  the ioredis timeouts, disables retries, and closes the client on the deadline. A Sentinel test
+  sends `ROLE` and fails on a role mismatch
+- connections: with `enableOfflineQueue: false` and no `maintNotifications` value, `getConn`
+  sets `maintNotifications: "disabled"` (3.x behavior on ioredis 6.1); an explicit user value wins
 - saved environment-variable connection configs reopen on the ConnString tab with the
   variable name selected; saved JSON configs reopen on the Connection tab
 - while environment-variable connection options are selected, the Connection tab is

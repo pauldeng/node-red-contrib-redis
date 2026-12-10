@@ -1,4 +1,5 @@
 const { describe, it, beforeEach, afterEach } = require("node:test");
+const { EventEmitter, on } = require("node:events");
 const helper = require("node-red-node-test-helper");
 const redisNode = require("../redis.js");
 const { cleanupKeys } = require("./helpers/cleanup");
@@ -20,14 +21,33 @@ function nextError(node) {
   return new Promise((resolve) => node.once("call:error", (call) => resolve(call.args[0])));
 }
 
+// Observable replacement for the removed node.command: INFO commandstats call counts of the
+// Lua entry points, from a direct connection that resets the counters first.
+const LUA_COMMANDS = ["eval", "eval_ro", "evalsha", "evalsha_ro", "fcall", "fcall_ro"];
+async function resetCalls(probe) {
+  await probe.config("RESETSTAT");
+}
+async function luaCalls(probe) {
+  const info = await probe.info("commandstats");
+  const calls = {};
+  for (const name of LUA_COMMANDS) {
+    const m = info.match(new RegExp("cmdstat_" + name + ":calls=(\\d+)"));
+    if (m) calls[name] = Number(m[1]);
+  }
+  return calls;
+}
+
 describe("Scripting commands", () => {
   const configNode = redisConfigNode("config1", "Local");
+  let probe;
 
   beforeEach(async () => {
+    probe = directRedis();
     await new Promise((resolve) => helper.startServer(resolve));
   });
 
   afterEach(async () => {
+    probe.disconnect();
     await helper.unload();
     await new Promise((resolve) => helper.stopServer(resolve));
     await new Promise((resolve, reject) =>
@@ -427,12 +447,13 @@ describe("Scripting commands", () => {
       await waitForNodeProp(luaNode, "sha1");
 
       const msgP = nextMessage(luaHelper);
+      await resetCalls(probe);
       luaNode.receive({ payload: [] });
       const msg = await msgP;
 
       msg.payload.should.equal("stored-ok");
       // EVALSHA is the command used when the SHA1 is cached.
-      luaNode.command.should.equal("evalsha");
+      (await luaCalls(probe)).should.deepEqual({ evalsha: 1 });
     }
   );
 
@@ -471,13 +492,14 @@ describe("Scripting commands", () => {
       }
 
       const msgP = nextMessage(luaHelper);
+      await resetCalls(probe);
       luaNode.receive({ payload: [] });
       const msg = await msgP;
 
       // Even though EVALSHA failed with NOSCRIPT, the script still ran because
       // the node re-sent the body via EVAL.
       msg.payload.should.equal("fallback-ok");
-      luaNode.command.should.equal("eval");
+      (await luaCalls(probe)).should.deepEqual({ evalsha: 1, eval: 1 });
     }
   );
 
@@ -507,11 +529,12 @@ describe("Scripting commands", () => {
       const sink = helper.getNode("luaro-helper");
 
       const msgP = nextMessage(sink);
+      await resetCalls(probe);
       node.receive({ payload: ["test:script:ro"] });
       const msg = await msgP;
 
       msg.payload.should.equal("ro-value");
-      node.command.should.equal("eval_ro");
+      (await luaCalls(probe)).should.deepEqual({ eval_ro: 1 });
     } finally {
       seed.disconnect();
     }
@@ -547,18 +570,20 @@ describe("Scripting commands", () => {
         await waitForNodeProp(node, "sha1");
 
         const firstP = nextMessage(sink);
+        await resetCalls(probe);
         node.receive({ payload: ["test:script:sharo"] });
         const first = await firstP;
         first.payload.should.equal("sha-value");
-        node.command.should.equal("evalsha_ro");
+        (await luaCalls(probe)).should.deepEqual({ evalsha_ro: 1 });
 
         // Evict the cached script, then re-fire to force NOSCRIPT -> EVAL_RO.
         await seed.script("flush");
         const secondP = nextMessage(sink);
+        await resetCalls(probe);
         node.receive({ payload: ["test:script:sharo"] });
         const second = await secondP;
         second.payload.should.equal("sha-value");
-        node.command.should.equal("eval_ro");
+        (await luaCalls(probe)).should.deepEqual({ evalsha_ro: 1, eval_ro: 1 });
       } finally {
         seed.disconnect();
       }
@@ -597,11 +622,12 @@ describe("Scripting commands", () => {
       await waitForNodeProp(node, "libname");
 
       const msgP = nextMessage(sink);
+      await resetCalls(probe);
       node.receive({ payload: ["test:script:fcall"] });
       const msg = await msgP;
 
       msg.payload.should.equal("fn-value");
-      node.command.should.equal("fcall");
+      (await luaCalls(probe)).should.deepEqual({ fcall: 1 });
     } finally {
       seed.disconnect();
     }
@@ -642,11 +668,12 @@ describe("Scripting commands", () => {
         await waitForNodeProp(node, "libname");
 
         const msgP = nextMessage(sink);
+        await resetCalls(probe);
         node.receive({ payload: ["test:script:fcallro"] });
         const msg = await msgP;
 
         msg.payload.should.equal("ro-fn-value");
-        node.command.should.equal("fcall_ro");
+        (await luaCalls(probe)).should.deepEqual({ fcall_ro: 1 });
       } finally {
         seed.disconnect();
       }
@@ -770,9 +797,13 @@ describe("Scripting commands", () => {
       const sink = helper.getNode("rostr-helper");
 
       const msgP = nextMessage(sink);
+      await resetCalls(probe);
       node.receive({ payload: [] });
       (await msgP).payload.should.equal(1);
-      node.command.should.equal("eval", 'string "false" must not enable read-only mode');
+      (await luaCalls(probe)).should.deepEqual(
+        { eval: 1 },
+        'string "false" must not enable read-only mode'
+      );
     }
   );
 
@@ -862,11 +893,12 @@ describe("Scripting commands", () => {
         await waitForNodeProp(node, "sha1");
 
         const errP = nextError(node);
+        await resetCalls(probe);
         node.receive({ payload: ["test:script:anchored"] });
         String(await errP).should.match(/NOSCRIPT lookup failed/);
 
-        node.command.should.equal(
-          "evalsha",
+        (await luaCalls(probe)).should.deepEqual(
+          { evalsha: 1 },
           "the node must stay on EVALSHA — switching to EVAL means the user error was " +
             "misclassified as a missing script"
         );
@@ -952,6 +984,156 @@ describe("Scripting commands", () => {
     }
   );
 
+  // ── R7: a closed redis-lua-script node starts no recovery and reports nothing late ──
+
+  const closeFlow = (lua) => [
+    configNode,
+    {
+      id: "first",
+      type: "redis-command",
+      server: "config1",
+      command: "PING",
+      topic: "",
+      params: "[]",
+      wires: [["first-helper"]],
+    },
+    { id: "first-helper", type: "helper" },
+    Object.assign(
+      {
+        id: "late-node",
+        type: "redis-lua-script",
+        server: "config1",
+        name: "late",
+        mode: "function",
+        readonly: false,
+        keyval: 0,
+        fname: "latefn",
+        block: false,
+        wires: [[]],
+      },
+      lua
+    ),
+  ];
+
+  async function nodeReady(node, text = "connected") {
+    const signal = AbortSignal.timeout(3000);
+    if (node.status.args.some(([s]) => s && s.text === text)) return;
+    for await (const [call] of on(node, "call:status", { signal })) {
+      if (call.args[0] && call.args[0].text === text) return;
+    }
+  }
+
+  it(
+    "redis-lua-script ignores a FUNCTION LOAD rejection that arrives after close",
+    { timeout: 8000 },
+    async function () {
+      // The shared connection stays open (the PING node uses it) while the load is held by
+      // CLIENT PAUSE; the Lua node closes; then the load rejects.
+      const badLib = "#!lua name=closebad\nthis is not lua";
+      await probe.client("PAUSE", 5000, "WRITE");
+      try {
+        await loadFlowAsync(closeFlow({ func: badLib }));
+        const first = helper.getNode("first");
+        const late = helper.getNode("late-node");
+        await nodeReady(first);
+        const events = [];
+        late.on("call:status", (c) => events.push(["status", c.args[0]]));
+        late.on("call:error", (c) => events.push(["error", String(c.args[0])]));
+        await late.close();
+        events.length = 0;
+        await probe.client("UNPAUSE");
+        const pongs = on(helper.getNode("first-helper"), "input", {
+          signal: AbortSignal.timeout(3000),
+        });
+        first.receive({ payload: [] });
+        // the PING reply follows the load reply on the shared connection
+        for await (const [pong] of pongs) {
+          pong.should.be.ok();
+          break;
+        }
+        // close itself clears the status with {}
+        events
+          .filter((e) => !(e[0] === "status" && Object.keys(e[1]).length === 0))
+          .should.deepEqual([], "a closed node must not set status or call node.error");
+      } finally {
+        await probe.client("UNPAUSE");
+      }
+    }
+  );
+
+  it(
+    "redis-lua-script does not recover when closed while FCALL is in flight",
+    { timeout: 8000 },
+    async function () {
+      const lib = [
+        "#!lua name=closefcall",
+        "redis.register_function('latefn', function(keys, args) return 1 end)",
+      ].join("\n");
+      await loadFlowAsync(closeFlow({ func: lib, block: true }));
+      const late = helper.getNode("late-node");
+      await nodeReady(late, "library loaded");
+      await probe.function("flush");
+      const statuses = [];
+      late.on("call:status", (c) => statuses.push(c.args[0].text));
+      const signal = AbortSignal.timeout(3000);
+      const progress = new EventEmitter();
+      const errors = on(late, "call:error", { signal });
+      const closes = on(progress, "closed", { signal });
+      const closeLate = async () => {
+        try {
+          await late.close();
+          progress.emit("closed", { ok: true });
+        } catch (err) {
+          progress.emit("closed", { ok: false, err });
+        }
+      };
+      late.receive({ payload: [] });
+      closeLate(); // not awaited; close() yields before it emits
+      let call;
+      for await ([call] of errors) {
+        break;
+      }
+      for await (const [r] of closes) {
+        if (!r.ok) throw r.err;
+        break;
+      }
+      String(call.args[0]).should.match(/Function not found/);
+      statuses.should.not.containEql("library loaded");
+    }
+  );
+
+  it(
+    "redis-lua-script completes an input that arrives while closing with one closed error",
+    { timeout: 5000 },
+    async function () {
+      await loadFlowAsync(closeFlow({ func: "return 1", mode: "script", block: true }));
+      const late = helper.getNode("late-node");
+      const signal = AbortSignal.timeout(3000);
+      const progress = new EventEmitter();
+      const errors = on(late, "call:error", { signal });
+      const closes = on(progress, "closed", { signal });
+      const closeLate = async () => {
+        try {
+          await late.close();
+          progress.emit("closed", { ok: true });
+        } catch (err) {
+          progress.emit("closed", { ok: false, err });
+        }
+      };
+      closeLate(); // not awaited; close() yields before it emits
+      late.receive({ payload: [] });
+      let call;
+      for await ([call] of errors) {
+        break;
+      }
+      for await (const [r] of closes) {
+        if (!r.ok) throw r.err;
+        break;
+      }
+      String(call.args[0]).should.match(/node is closed/);
+    }
+  );
+
   it(
     "redis-lua-script errors in function mode when the library source is empty",
     { timeout: 5000 },
@@ -1018,11 +1200,12 @@ describe("Scripting commands", () => {
         const sink = helper.getNode("blk-helper");
 
         const msgP = nextMessage(sink);
+        await resetCalls(probe);
         node.receive({ payload: ["test:script:block"] });
         const msg = await msgP;
 
         msg.payload.should.equal("block-value");
-        node.command.should.equal("eval");
+        (await luaCalls(probe)).should.deepEqual({ eval: 1 });
       } finally {
         seed.disconnect();
       }
@@ -1064,11 +1247,12 @@ describe("Scripting commands", () => {
         await waitForNodeProp(node, "libname");
 
         const msgP = nextMessage(sink);
+        await resetCalls(probe);
         node.receive({ payload: ["test:script:blockfn"] });
         const msg = await msgP;
 
         msg.payload.should.equal("block-fn-value");
-        node.command.should.equal("fcall");
+        (await luaCalls(probe)).should.deepEqual({ fcall: 1 });
       } finally {
         seed.disconnect();
       }
