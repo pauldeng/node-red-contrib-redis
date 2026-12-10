@@ -151,10 +151,34 @@ One-time setup on npmjs.com (package → Settings → Trusted publishers → Git
 | Organization/user | `pauldeng`               |
 | Repository        | `node-red-contrib-redis` |
 | Workflow filename | `release.yml`            |
-| Environment       | leave empty              |
+| Environment       | `release`                |
 
 Renaming `.github/workflows/release.yml` invalidates that config — update npmjs.com in the
 same change.
+
+Migration from 3.x (the trusted publisher with an empty environment): when the next release is
+ready, delete that trusted publisher and add the one in the table. After that, an older
+workflow run without the environment cannot publish, not even on a re-run. npm makes a new
+trusted publisher expire if it does not publish within two days: add it only when the release is
+ready. If it expires, delete the expired one, then add it again.
+
+One-time setup on GitHub (do it before the first release). If the environment `release` does
+not exist, the first run makes it without a reviewer, and nothing stops the publish.
+
+- Make the environment `release` (Settings → Environments). Required reviewers: the owner. Do
+  not turn on "Prevent self-review" when the owner is the only reviewer. Turn off "Allow
+  administrators to bypass configured protection rules", or else an administrator can publish
+  without the approval. Deployment branches and tags: "Selected branches and tags", with a
+  **Tag** rule for the pattern `v*`.
+- Make a tag ruleset for `v*` that restricts creations, updates and deletions (bypass:
+  repository admin), and set its enforcement to **Active** (a new ruleset is Disabled). This
+  controls who can make or move a release tag. A collaborator with
+  write access can still publish a GitHub Release from an existing tag, so the approval of the
+  environment is the control on the npm publish.
+- Keep **Enable release immutability** off (Settings → General → Releases). The `assets` job
+  attaches files to the release after it is published.
+- Make the "Allow npm publish" setting of the npm trusted publisher active: a new trusted
+  publisher allows only `npm stage publish` by default.
 
 Per release:
 
@@ -170,7 +194,8 @@ Per release:
    editor tests. It then packs one tarball, checks the package files against the allowlist,
    writes `SHA256SUMS`, installs the tarball into a clean Node-RED 5 and loads all six node
    types. It uploads the tarball and `SHA256SUMS` as a workflow artifact.
-2. `publish` downloads that artifact, checks `SHA256SUMS` and the version, and publishes that
+2. `publish` waits for the owner to approve the environment `release`. Approve it only after
+   `pack` is green. Then it downloads that artifact, checks `SHA256SUMS` and the version, and publishes that
    tarball with provenance. If npm already has this version with the same tarball, it skips
    the publish. If npm has this version with a different tarball, it fails.
 3. `assets` attaches the tarball and `SHA256SUMS` to the GitHub Release.
