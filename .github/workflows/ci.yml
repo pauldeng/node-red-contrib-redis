@@ -35,6 +35,8 @@ jobs:
       - run: npm install -g --ignore-scripts npm@${{ matrix.npm }}
       - run: npm ci
       - run: npx prettier --check .
+      - run: npm run check:async-style -- redis.js lib scripts .github test/deployments test/helpers/node-red.js test/helpers/flows.js test/harness_pilot_spec.js
+      - run: node --test scripts/check-async-style.test.js
       - run: npm audit --omit=dev
       - name: Pack and check the package contents
         run: |
@@ -62,13 +64,9 @@ jobs:
         deployment:
           - single-noauth
           - single-auth
-          - single-unix
           - cluster-auth
           - sentinel-auth
           - valkey-noauth
-          - valkey-auth
-          - valkey-cluster-auth
-          - valkey-sentinel-auth
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -76,7 +74,7 @@ jobs:
           node-version: "24"
           cache: npm
       - run: npm ci
-      - run: npm test -- ${{ matrix.deployment }}
+      - run: npm run test:ci -- ${{ matrix.deployment }}
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

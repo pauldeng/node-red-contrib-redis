@@ -1,5 +1,5 @@
 const path = require("node:path");
-const { setTimeout: timerSleep } = require("node:timers/promises");
+const { setTimeout: timerSleep } = require("node:timers/promises"); // async-style: retry backoff, interruptible by AbortSignal
 const { EventEmitter, on, once } = require("node:events");
 const { createConnections, isClusterConnection } = require("./lib/connections");
 const { registerDiagnostics } = require("./lib/diagnostics");

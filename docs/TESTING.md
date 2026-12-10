@@ -21,6 +21,49 @@ Docker yourself before running the suite.
 Do not start a separate Redis on the test ports while running `npm test`; the runner owns
 one local deployment at a time and tears it down with volumes before continuing.
 
+## Async style check
+
+`npm run check:async-style` checks owner rules A1 and A2.
+
+- A1: use async/await with try/catch. Do not use `new Promise`, `Promise.*` or `.then`,
+  `.catch`, `.finally` chains. Nothing exempts A1.
+- A2: do not sleep or poll. Wait for an event with a deadline. A timer is allowed only as a
+  deadline, a retry backoff or a debounce. Put `// async-style: <reason>` on that line. The
+  comment exempts A2 only.
+
+The check parses JavaScript with `acorn`, so comments, strings and regex literals cannot
+confuse it. It parses the JavaScript in `<script>` blocks of `.html` files. A file that does not
+parse is a violation. The comment must be on the same or the previous line.
+
+Shell scripts, workflow files (`.github/workflows`) and Compose files get a line check for
+`sleep` (A2 only). The exemption there is `# async-style: <reason>`.
+
+CI runs the check on `redis.js`, `lib`, `scripts`, `.github`, `test/deployments` and the new
+harness files. Test the check itself with `node --test scripts/check-async-style.test.js`.
+
+## Test tiers
+
+`npm test` is the local default. It runs all specs on all deployments.
+
+`npm run test:ci` is the GitHub CI tier. It sets `TEST_TIER=ci`. It runs only the CI
+deployments, and each one runs an explicit list of spec files kept in
+`scripts/run-deployment-tests.js`:
+
+| Deployment      | CI specs                                                       |
+| --------------- | -------------------------------------------------------------- |
+| `single-noauth` | `CI_SPECS` (connections, pilot, status, in, out, command, ...) |
+| `valkey-noauth` | `CI_SPECS`                                                     |
+| `single-auth`   | `redis_credentials_spec.js`, `redis_connections_spec.js`       |
+| `cluster-auth`  | `redis_cluster_deployment_spec.js`                             |
+| `sentinel-auth` | `redis_sentinel_deployment_spec.js`                            |
+
+The stalled-peer deadline and stalled-QUIT proxy cases live in `test/redis_status_slow_spec.js`.
+It runs in `npm test` and is not in `CI_SPECS`.
+
+`valkey-cluster-auth`, `valkey-sentinel-auth`, `valkey-auth`, `single-unix` and `memorydb`
+run locally only. The tier run fails if a listed spec file does not exist. Selection is by this
+list, not by skips inside tests. Run one deployment with `npm run test:ci -- single-noauth`.
+
 ## Main command
 
 Run all deployment tests:
@@ -45,9 +88,11 @@ npm test -- single-noauth valkey-sentinel-auth
 The runner keeps going after a failed deployment, saves `docker compose logs` of every failed
 deployment (including startup failures) to `test-results/deployment-logs/<name>.log` (ignored by
 git), prints a summary table (result, pass/fail counts, test and startup duration), and exits
-non-zero if any deployment failed. `TEST_COVERAGE=1 npm test` adds
-`--experimental-test-coverage --test-coverage-include=redis.js` and shows redis.js
-line/branch/function coverage in the summary.
+non-zero if any deployment failed. `TEST_COVERAGE=1 npm test` sets `NODE_V8_COVERAGE` for each deployment, so the
+test files and the Node-RED child processes of the real harness write V8 coverage. `c8` reports
+`redis.js` and `lib/` for each deployment in the summary. The run fails if the report is empty
+or has no data for those files. The raw data stays in
+`test-results/coverage/<deployment>/raw`.
 
 Readiness uses Docker healthchecks only, consumed through `docker compose up --wait
 --wait-timeout` — the runner has no sleep or poll loops. Standalone services run an
@@ -256,6 +301,21 @@ so cluster and MemoryDB keep execution-level block coverage.
 
 Helpers:
 
+- `test/helpers/node-red.js` — the real Node-RED harness: a Node-RED child process for each
+  spec file, observed through the admin API and `/comms`. `deploy(flows, type)` (one at a time;
+  it ends when, after the POST, Node-RED logs that the flows started and announces the revision
+  that `POST /flows` returned; a missing-node-types log fails it at once), `inject(id)`,
+  `mark()` and `waitFor(kind, predicate, { after, ms, sequence })` (history after the cursor
+  first, then events; the default cursor is the last successful deploy). `sequence` is a list
+  of predicates of the same kind that must match in order before `predicate` counts. Example:
+  `waitFor("status", isConnected, { sequence: [isReconnecting] })`. `/comms` batches records for
+  about 50 ms, so a record can arrive after `mark()` although Node-RED emitted it before. Give
+  each node a unique id in each test, and use `sequence` when one node changes state twice.
+  `stop()` ends every active `waitFor()` first. It sends SIGTERM and waits 20 s. It throws if it needed SIGKILL, because a killed child
+  writes no coverage. Replaces `node-red-node-test-helper` (T4).
+- `test/helpers/flows.js` — flow builders for the harness: `flow()` puts nodes on a tab with
+  x/y, plus `debug`, `inject`, `catchNode`, `complete` and `check` (asserts inside the flow,
+  because the Debug node re-encodes values)
 - `test/helpers/deployment.js` — active standalone Redis config and direct clients
 - `test/helpers/cleanup.js` — pattern cleanup for standalone deployments
 - `test/helpers/topology.js` — Node-RED flow invocation helpers for topology specs

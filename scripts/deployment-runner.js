@@ -272,15 +272,20 @@ async function logServerVersion(options, label, expectedEngine) {
 // --test-concurrency=1 keeps spec files running one at a time: they share one live
 // Redis/Valkey server per deployment and mutate global server state (CONFIG SET, ACL
 // users, SLOWLOG), so concurrent files would race on that shared state.
-// TEST_COVERAGE=1 adds node's built-in coverage for the runtime: redis.js and lib/.
-async function runNodeTest(specs, env) {
+// TEST_COVERAGE=1 collects V8 coverage of the runtime (redis.js and lib/) with NODE_V8_COVERAGE.
+// The variable reaches every process: the test files and the Node-RED child processes that the
+// real harness starts. c8 then reports the raw data of this deployment, which stays in
+// test-results/coverage/<deployment>/raw for a merge over all deployments.
+const COVERAGE_DIR = path.join(ROOT, "test-results", "coverage");
+
+async function runNodeTest(specs, env, name = "run") {
   const args = ["--test", "--test-concurrency=1"];
-  if (process.env.TEST_COVERAGE === "1") {
-    args.push(
-      "--experimental-test-coverage",
-      "--test-coverage-include=redis.js",
-      "--test-coverage-include=lib/**"
-    );
+  const coverage = process.env.TEST_COVERAGE === "1";
+  const rawDir = path.join(COVERAGE_DIR, name, "raw");
+  if (coverage) {
+    await fs.rm(rawDir, { recursive: true, force: true });
+    await fs.mkdir(rawDir, { recursive: true });
+    env = Object.assign({}, env, { NODE_V8_COVERAGE: rawDir });
   }
   const { code, output } = await exec(process.execPath, args.concat(specs), {
     env,
@@ -292,14 +297,53 @@ async function runNodeTest(specs, env) {
     const match = new RegExp(`(?:^|\\n)(?:#|ℹ) ${label} (\\d+)`).exec(text);
     return match ? Number(match[1]) : 0;
   };
-  const cov = /all files\s*\|\s*([\d.]+)\s*\|\s*([\d.]+)\s*\|\s*([\d.]+)/.exec(text);
+  let cov = null;
+  if (coverage) {
+    cov = await coverageSummary(rawDir);
+  }
   return {
     code,
     pass: count("pass"),
     fail: count("fail"),
     skipped: count("skipped"),
-    coverage: cov ? { lines: cov[1], branches: cov[2], functions: cov[3] } : null,
+    coverage: cov,
   };
+}
+
+// c8 text-summary of one raw coverage folder: { lines, branches, functions } in percent.
+async function coverageSummary(rawDir) {
+  const { code, output } = await exec(
+    process.execPath,
+    [
+      require.resolve("c8/bin/c8.js"),
+      "report",
+      "--temp-directory",
+      rawDir,
+      "--report-dir",
+      path.join(rawDir, "..", "report"),
+      "--include",
+      "redis.js",
+      "--include",
+      "lib/**",
+      "--reporter",
+      "text-summary",
+    ],
+    { capture: true, seconds: EXEC_GRACE_SECONDS }
+  );
+  // A report without data must fail the deployment: a killed Node-RED child writes no coverage.
+  const num = (label) => {
+    const match = new RegExp(`${label}\\s*:\\s*([\\d.]+)%\\s*\\(\\s*\\d+/(\\d+)`).exec(output);
+    if (!match || Number(match[2]) === 0) {
+      throw new Error(
+        `coverage requested but the report has no data for redis.js or lib/:\n${output}`
+      );
+    }
+    return match[1];
+  };
+  if (code !== 0) {
+    throw new Error(`c8 report exited with code ${code}:\n${output}`);
+  }
+  return { lines: num("Lines"), branches: num("Branches"), functions: num("Functions") };
 }
 
 const seconds = (ms) => `${(ms / 1000).toFixed(1)}s`;
@@ -326,7 +370,7 @@ async function runDeployment(deployment) {
     console.log(`==> ${deployment.name}: running tests`);
     const testStart = performance.now();
     try {
-      Object.assign(result, await runNodeTest(deployment.specs, deployment.env));
+      Object.assign(result, await runNodeTest(deployment.specs, deployment.env, deployment.name));
     } finally {
       result.testMs = performance.now() - testStart;
     }

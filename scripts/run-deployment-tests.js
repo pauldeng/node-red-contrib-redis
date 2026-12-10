@@ -4,6 +4,8 @@
 // With no arguments every deployment runs (plus MemoryDB when MEMORYDB_ENABLED=1); with names,
 // only those run (CI uses this for one matrix job per deployment). TEST_COVERAGE=1 adds
 // runtime (redis.js and lib/) coverage to the summary.
+// TEST_TIER=ci (npm run test:ci) runs only the CI deployments, each with its explicit CI spec
+// list below. A listed spec that does not exist fails the run. Without a tier, every spec runs.
 
 const path = require("node:path");
 const fs = require("node:fs/promises");
@@ -36,6 +38,38 @@ async function standaloneSpecs() {
     .map((name) => `test/${name}`);
 }
 
+// Essential specs for GitHub CI (docs/PLAN.md 9.5). The T4 migration refines this list.
+const CI_SPECS = [
+  "redis_connections_spec.js",
+  "harness_pilot_spec.js",
+  "redis_status_spec.js",
+  "redis_in_spec.js",
+  "redis_out_spec.js",
+  "redis_command_spec.js",
+  "scripting_commands_spec.js",
+  "redis_instance_spec.js",
+  "ioredis_v6_characterization_spec.js",
+];
+// Deployment name -> CI spec list. Deployments not listed here run locally only.
+const CI_TIER = {
+  "single-noauth": CI_SPECS,
+  "valkey-noauth": CI_SPECS,
+  "single-auth": ["redis_credentials_spec.js", "redis_connections_spec.js"],
+  "cluster-auth": ["redis_cluster_deployment_spec.js"],
+  "sentinel-auth": ["redis_sentinel_deployment_spec.js"],
+};
+
+async function applyCiTier(all) {
+  const present = new Set(await fs.readdir(path.join(ROOT, "test")));
+  const missing = [...new Set(Object.values(CI_TIER).flat())].filter((n) => !present.has(n));
+  if (missing.length > 0) {
+    throw new Error(`CI spec file(s) not found in test/: ${missing.join(", ")}`);
+  }
+  return all
+    .filter((d) => d.name in CI_TIER)
+    .map((d) => ({ ...d, specs: CI_TIER[d.name].map((n) => `test/${n}`) }));
+}
+
 let unixSocketDir;
 
 function missingMemoryDbEnv() {
@@ -59,9 +93,11 @@ async function runMemoryDb() {
   console.log("\n==> memorydb: running AWS MemoryDB tests");
   const started = performance.now();
   try {
-    const run = await runNodeTest(["test/memorydb_deployment_spec.js"], {
-      REDIS_DEPLOYMENT: "memorydb",
-    });
+    const run = await runNodeTest(
+      ["test/memorydb_deployment_spec.js"],
+      { REDIS_DEPLOYMENT: "memorydb" },
+      "memorydb"
+    );
     Object.assign(result, run, { status: run.code === 0 ? "PASS" : "FAIL" });
   } catch (err) {
     result.status = "FAIL";
@@ -142,9 +178,11 @@ async function buildDeployments() {
 
 async function main() {
   try {
-    const all = await buildDeployments();
+    const ci = process.env.TEST_TIER === "ci";
+    const built = await buildDeployments();
+    const all = ci ? await applyCiTier(built) : built;
     const requested = process.argv.slice(2);
-    const known = new Set([...all.map((d) => d.name), "memorydb"]);
+    const known = new Set([...all.map((d) => d.name), ...(ci ? [] : ["memorydb"])]);
     const unknown = requested.filter((name) => !known.has(name));
     if (unknown.length > 0) {
       throw new Error(
@@ -162,7 +200,7 @@ async function main() {
     for (const deployment of selected) {
       results.push(await runDeployment(deployment));
     }
-    if (!requested.length || requested.includes("memorydb")) {
+    if (!ci && (!requested.length || requested.includes("memorydb"))) {
       results.push(await runMemoryDb());
     }
     printSummary(results);
