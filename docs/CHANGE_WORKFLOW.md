@@ -160,17 +160,28 @@ Per release:
 
 1. Bump `version` in `package.json` and move the `CHANGELOG.md` unreleased entries under it.
 2. Merge to `main`.
-3. Create a GitHub Release tagged `v<version>` (for a Release event, the tag must match
-   `package.json`, or the workflow fails before publishing). The manual `workflow_dispatch`
-   escape hatch intentionally has no tag comparison and publishes the selected ref's package
-   version; use it only for an explicit maintainer-controlled recovery.
+3. Publish a GitHub Release tagged `v<version>`. The tag must be a stable `vX.Y.Z`, its commit
+   must be on `main`, and the tag must equal the `package.json` version. If not, the workflow
+   stops before it publishes.
 
-`Release` then re-runs the full gate — Prettier, `npm audit --omit=dev`, `npm test`, the
-Playwright editor tests, and a packed-contents check (`npm pack --dry-run --json`, rejecting
-any file outside the runtime/editor/examples/icons/README-assets/changelog/license/package-
-metadata allowlist) — and publishes with provenance. Confirm the result with
+`Release` has three jobs:
+
+1. `pack` runs the full gate: Prettier, `npm audit --omit=dev`, `npm test` and the Playwright
+   editor tests. It then packs one tarball, checks the package files against the allowlist,
+   writes `SHA256SUMS`, installs the tarball into a clean Node-RED 5 and loads all six node
+   types. It uploads the tarball and `SHA256SUMS` as a workflow artifact.
+2. `publish` downloads that artifact, checks `SHA256SUMS` and the version, and publishes that
+   tarball with provenance. If npm already has this version with the same tarball, it skips
+   the publish. If npm has this version with a different tarball, it fails.
+3. `assets` attaches the tarball and `SHA256SUMS` to the GitHub Release.
+
+If `publish` or `assets` fails, use **Re-run failed jobs**. That re-run uses the artifact of the
+first `pack`, so npm and the release get the same file. If `pack` fails, or you re-run all jobs,
+`pack` makes a new artifact. Then `publish` skips a version that npm already has only when the
+new tarball is byte-identical; else it fails. Confirm the result with
 `npm view @pauldeng/node-red-contrib-redis@<version> dist`: a CI publish has an `attestations`
-field, a workstation publish does not.
+field, a workstation publish does not. To check a downloaded release asset, run
+`sha256sum -c SHA256SUMS` in its folder.
 
 ## Definition of Done
 

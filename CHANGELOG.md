@@ -60,6 +60,10 @@ All notable changes to this project are documented here. This project follows
 
 ### Changes
 
+- **Release assets.** The release workflow attaches the published `.tgz` and its `SHA256SUMS`
+  file to the GitHub release. CI checks the package contents and installs the tarball into a
+  clean Node-RED 5 with npm 11 and npm 12. Workflow actions are pinned to commit SHAs, and
+  Dependabot updates them.
 - `ioredis` is now 6.1.1.
 - **Integer precision.** Integer replies up to 2^53-1 (9007199254740991) are now exact.
   ioredis 6.0 returned 9007199254740992 for this value. Larger values still round: `INCRBY`
