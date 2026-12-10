@@ -1,8 +1,7 @@
 "use strict";
 
 const { describe, it, before, after } = require("node:test");
-const fs = require("fs");
-const path = require("path");
+const { COMMANDS } = require("../resources/redis-editor.js");
 
 // Commands present on this Redis 8.10 deployment (per COMMAND LIST) that are deliberately
 // NOT suggested in the redis-command datalist. Each entry names the concrete reason so a
@@ -1403,8 +1402,8 @@ describe("BACKUP (Redis 8.10 admin command, excluded from datalist suggestions)"
 // Full-coverage check for the redis-command datalist: every command this deployed Redis
 // reports (root name only, subcommands collapsed) must be either suggested or explicitly
 // named in DATALIST_EXCLUSIONS above — no unreviewed gaps, no stale suggestions the server
-// doesn't recognize. Complements (does not replace) the cheap no-Redis spot checks in
-// test/redis_lua_ui_spec.js. Self-skips when COMMAND LIST itself is unsupported (pre-7.0
+// doesn't recognize. The Playwright datalist test checks that the editor renders exactly this
+// array. Self-skips when COMMAND LIST itself is unsupported (pre-7.0
 // Redis), since this audit is scoped to the current-feature target, not the compatibility
 // floor.
 function isUnsupportedCommandListError(err) {
@@ -1463,16 +1462,13 @@ describe("redis-command datalist vs. live COMMAND LIST", () => {
         client.disconnect();
       }
 
-      const html = fs.readFileSync(path.join(__dirname, "../redis.html"), "utf8");
-      const templateIdx = html.indexOf('data-template-name="redis-command"');
-      const scriptEnd = html.indexOf("</script>", templateIdx);
-      const block = html.slice(templateIdx, scriptEnd);
-      const datalist = new Set();
-      const optionRe = /<option value="([^"]+)">/g;
-      let m;
-      while ((m = optionRe.exec(block))) {
-        datalist.add(m[1].toUpperCase());
-      }
+      // Playwright checks that the editor renders exactly this array.
+      const datalist = new Set(COMMANDS.map((name) => name.toUpperCase()));
+
+      [...datalist]
+        .filter((cmd) => DATALIST_EXCLUSIONS.has(cmd))
+        .sort()
+        .should.eql([], "commands that are both suggested and in DATALIST_EXCLUSIONS");
 
       const missing = [...liveRoots].filter(
         (cmd) => !datalist.has(cmd) && !DATALIST_EXCLUSIONS.has(cmd)

@@ -39,7 +39,7 @@ Node behavior and lifecycle:
 - `../test/redis_command_spec.js` — `redis-command` basic SET/GET/DEL flow
 - `../test/redis_status_spec.js` — status + shutdown across **all** node types
 - `../test/redis_lua_conn_spec.js` — Lua connection isolation across config nodes
-- `../test/redis_lua_ui_spec.js` — Lua editor/library UI (static HTML parse, no Redis needed)
+- `../test/playwright/redis-editor.spec.js` — Lua editor/library UI (Playwright)
 - `../test/redis_credentials_spec.js` — `redis-config` secret merge from the `secrets` credential (single/cluster/sentinel/legacy/env) plus guarded end-to-end auth
 - `../test/deployment_bad_port_spec.js` — unreachable-host port helper (`REDIS_BAD_PORT` loud failure / auto-pick; no Redis needed)
 
@@ -174,7 +174,6 @@ Read:
 
 - `../redis.js` `RedisLua`
 - `../redis.html` `redis-lua-script`
-- `../test/redis_lua_ui_spec.js`
 - `../test/scripting_commands_spec.js` for runtime read-only/function behavior
 - `../test/playwright/redis-editor.spec.js` for real editor/library behavior
 - `../test/redis_status_spec.js`

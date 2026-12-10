@@ -24,7 +24,7 @@ When starting work, read in this order:
 
 For Lua/library-related changes, also read:
 
-- `test/redis_lua_ui_spec.js`
+- `test/playwright/redis-editor.spec.js` (Lua editor and Library save/open)
 - the `redis-lua-script` section in `docs/NODE_GUIDE.md`
 
 ## Commands

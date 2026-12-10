@@ -190,92 +190,10 @@
   }
 </style>
 
+<script src="resources/@pauldeng/node-red-contrib-redis/redis-editor.js"></script>
 <script type="text/javascript">
   "use strict";
   /*global RED*/
-  // Secret extract/merge for redis-config. extractSecrets is editor-only
-  // (oneditsave). mergeSecrets MUST stay in sync with redis.js (runtime): same
-  // paths — single/sentinel `password`, sentinel `sentinelPassword`, cluster
-  // per-node `nodes[i]`.
-  function extractSecrets(options) {
-    var secrets = {};
-    if (Array.isArray(options)) {
-      var pws = options.map(function (node) {
-        return node && node.password ? node.password : "";
-      });
-      if (
-        pws.some(function (p) {
-          return p;
-        })
-      ) {
-        secrets.nodes = pws;
-      }
-      var strippedNodes = options.map(function (node) {
-        var copy = Object.assign({}, node);
-        delete copy.password;
-        return copy;
-      });
-      return { stripped: strippedNodes, secrets: secrets };
-    }
-    if (options && typeof options === "object") {
-      var stripped = Object.assign({}, options);
-      if (Array.isArray(options.sentinels)) {
-        if (options.password) {
-          secrets.password = options.password;
-        }
-        if (options.sentinelPassword) {
-          secrets.sentinelPassword = options.sentinelPassword;
-        }
-        delete stripped.password;
-        delete stripped.sentinelPassword;
-      } else {
-        if (options.password) {
-          secrets.password = options.password;
-        }
-        delete stripped.password;
-      }
-      return { stripped: stripped, secrets: secrets };
-    }
-    return { stripped: options, secrets: secrets };
-  }
-  function mergeSecrets(options, secrets) {
-    if (!secrets || typeof secrets !== "object") {
-      return options;
-    }
-    if (Array.isArray(options)) {
-      if (Array.isArray(secrets.nodes)) {
-        secrets.nodes.forEach(function (pw, i) {
-          if (pw && options[i]) {
-            options[i].password = pw;
-          }
-        });
-      }
-      return options;
-    }
-    if (options && typeof options === "object") {
-      if (Array.isArray(options.sentinels)) {
-        if (secrets.password) {
-          options.password = secrets.password;
-        }
-        if (secrets.sentinelPassword) {
-          options.sentinelPassword = secrets.sentinelPassword;
-        }
-      } else if (secrets.password) {
-        options.password = secrets.password;
-      }
-    }
-    return options;
-  }
-  function parseSecrets(value) {
-    if (!value) {
-      return {};
-    }
-    try {
-      return JSON.parse(value) || {};
-    } catch (e) {
-      return {};
-    }
-  }
   RED.nodes.registerType("redis-config", {
     category: "config",
     defaults: {
@@ -306,6 +224,18 @@
       var singleTcpFamily;
       var lastEnvOptions =
         this.optionsType === "env" ? $("#node-config-input-options").val() || "" : "";
+      // Node-RED sets autocomplete="off" on dialog inputs. Browsers ignore it for passwords.
+      $("#redis-config-single-password, #redis-config-cluster-password").attr(
+        "autocomplete",
+        "new-password"
+      );
+      var asNumber = RedisEditor.asNumber;
+      var parseEndpoint = RedisEditor.parseEndpoint;
+      var formatEndpoint = RedisEditor.formatEndpoint;
+      var cleanKnownSingleKeys = RedisEditor.cleanKnownSingleKeys;
+      var cleanKnownClusterNodeKeys = RedisEditor.cleanKnownClusterNodeKeys;
+      var cleanKnownSentinelKeys = RedisEditor.cleanKnownSentinelKeys;
+
       var redisConfigTabs = RED.tabs.create({
         id: "node-config-redis-tabs",
         onchange: function (tab) {
@@ -313,9 +243,7 @@
           $("#" + tab.id).show();
           resizeConfigLayout();
           if (optionsEditor) {
-            setTimeout(function () {
-              optionsEditor.resize();
-            }, 0);
+            optionsEditor.resize();
           }
         },
       });
@@ -327,53 +255,6 @@
         id: "redis-config-tab-options",
         label: "ConnString",
       });
-
-      function asNumber(value, fallback) {
-        if (value === undefined || value === null || value === "") {
-          return fallback;
-        }
-        var parsed = Number(value);
-        return Number.isNaN(parsed) ? fallback : parsed;
-      }
-
-      function parseEndpoint(value, defaultPort) {
-        var endpoint = (value || "").trim();
-        if (!endpoint) {
-          return {
-            host: "",
-            port: defaultPort,
-          };
-        }
-        var port = defaultPort;
-        var host = endpoint;
-        var bracketMatch = endpoint.match(/^\[([^\]]+)\](?::(\d+))?$/);
-        if (bracketMatch) {
-          host = bracketMatch[1];
-          if (bracketMatch[2]) {
-            port = asNumber(bracketMatch[2], defaultPort);
-          }
-        } else {
-          var portMatch = endpoint.match(/^(.*):(\d+)$/);
-          if (portMatch && portMatch[1].indexOf(":") === -1) {
-            host = portMatch[1];
-            port = asNumber(portMatch[2], defaultPort);
-          }
-        }
-        return {
-          host: host,
-          port: port,
-        };
-      }
-
-      function formatEndpoint(host, port) {
-        if (!host) {
-          return "";
-        }
-        if (host.indexOf(":") !== -1 && host[0] !== "[") {
-          return "[" + host + "]:" + port;
-        }
-        return host + ":" + port;
-      }
 
       function parseJsonOptions() {
         if (optionsEditor) {
@@ -435,57 +316,6 @@
           target.tls = {};
         }
         return target;
-      }
-
-      function cleanKnownSingleKeys(options) {
-        var copy = {};
-        if (Array.isArray(options)) {
-          return copy;
-        }
-        Object.keys(options || {}).forEach(function (key) {
-          if (
-            ["host", "port", "family", "username", "password", "db", "tls", "path"].indexOf(key) ===
-            -1
-          ) {
-            copy[key] = options[key];
-          }
-        });
-        return copy;
-      }
-
-      function cleanKnownClusterNodeKeys(options) {
-        var copy = {};
-        Object.keys(options || {}).forEach(function (key) {
-          if (["host", "port", "username", "password", "db", "tls"].indexOf(key) === -1) {
-            copy[key] = options[key];
-          }
-        });
-        return copy;
-      }
-
-      function cleanKnownSentinelKeys(options) {
-        var copy = {};
-        if (Array.isArray(options)) {
-          return copy;
-        }
-        Object.keys(options || {}).forEach(function (key) {
-          if (
-            [
-              "sentinels",
-              "name",
-              "role",
-              "username",
-              "password",
-              "tls",
-              "sentinelUsername",
-              "sentinelPassword",
-              "sentinelTLS",
-            ].indexOf(key) === -1
-          ) {
-            copy[key] = options[key];
-          }
-        });
-        return copy;
       }
 
       function getListItems(selector) {
@@ -568,6 +398,7 @@
                 placeholder: "Password",
               })
                 .val(item.password || "")
+                .attr("autocomplete", "new-password")
                 .appendTo(fields);
               $("<span>", {
                 class: "redis-config-list-tls",
@@ -1039,9 +870,9 @@
       $("#redis-config-options-type").val(this.optionsType === "env" ? "env" : "json");
       updateOptionsType();
 
-      var initialOptions = mergeSecrets(
+      var initialOptions = RedisEditor.mergeSecrets(
         parseJsonOptions() || {},
-        parseSecrets($("#node-config-input-secrets").val())
+        RedisEditor.parseSecrets($("#node-config-input-secrets").val())
       );
       populateFormFromOptions(initialOptions);
       if ($("#redis-config-options-type").val() === "json") {
@@ -1054,7 +885,6 @@
         function () {
           updateVisibility();
           syncConnectionToEditor();
-          setTimeout(updateVisibility, 0);
         }
       );
       $("#redis-config-connection-tab input, #redis-config-connection-tab select").on(
@@ -1095,11 +925,11 @@
         runConnectionTest($(this).siblings(".redis-config-test-message"));
       });
 
-      setTimeout(function () {
-        resizeConfigLayout();
-        redisConfigTabs.resize();
-        optionsEditor.resize();
-      }, 0);
+      // Node-RED calls oneditresize after the tray is sized. Lay out once now as well.
+      node.redisConfigTabs = redisConfigTabs;
+      resizeConfigLayout();
+      redisConfigTabs.resize();
+      optionsEditor.resize();
     },
     oneditsave: function () {
       var type = $("#redis-config-options-type").val() || "json";
@@ -1119,7 +949,7 @@
           }
         }
         if (parsed !== null && parsed !== undefined) {
-          var result = extractSecrets(parsed);
+          var result = RedisEditor.extractSecrets(parsed);
           $("#node-config-input-options").val(JSON.stringify(result.stripped));
           $("#node-config-input-secrets").val(
             Object.keys(result.secrets).length ? JSON.stringify(result.secrets) : ""
@@ -1135,6 +965,7 @@
         this.redisConfigOptionsEditor = null;
       }
       this.redisConfigResizeLayout = null;
+      this.redisConfigTabs = null;
     },
     oneditcancel: function () {
       if (this.redisConfigOptionsEditor) {
@@ -1142,10 +973,14 @@
         this.redisConfigOptionsEditor = null;
       }
       this.redisConfigResizeLayout = null;
+      this.redisConfigTabs = null;
     },
     oneditresize: function () {
       if (this.redisConfigResizeLayout) {
         this.redisConfigResizeLayout();
+      }
+      if (this.redisConfigTabs) {
+        this.redisConfigTabs.resize();
       }
       if (this.redisConfigOptionsEditor) {
         this.redisConfigOptionsEditor.resize();
@@ -1982,6 +1817,7 @@
       return this.name || "redis " + this.command + " " + (this.topic || "");
     },
     oneditprepare: function () {
+      RedisEditor.fillCommandList("#node-input-command-list");
       $("#node-input-params").typedInput({
         default: "json",
         typeField: "#node-input-paramsType",
@@ -2008,429 +1844,6 @@
       <label for="node-input-command"><i class="fa fa-terminal"></i> Command</label>
       <input type="text" id="node-input-command" list="node-input-command-list" placeholder="SET">
       <datalist id="node-input-command-list">
-          <option value="ACL">
-          <option value="APPEND">
-          <option value="AUTH">
-          <option value="BGREWRITEAOF">
-          <option value="BGSAVE">
-          <option value="BITCOUNT">
-          <option value="BITFIELD">
-          <option value="BITFIELD_RO">
-          <option value="BITOP">
-          <option value="BITPOS">
-          <option value="BITRANGEINTARRAY">
-          <option value="BLMOVE">
-          <option value="BLMOVEM">
-          <option value="BLMPOP">
-          <option value="BLPOP">
-          <option value="BRPOP">
-          <option value="BRPOPLPUSH">
-          <option value="BZMOVE">
-          <option value="BZMPOP">
-          <option value="BZPOPMAX">
-          <option value="BZPOPMIN">
-          <option value="CLIENT">
-          <option value="CLUSTER">
-          <option value="COMMAND">
-          <option value="CONFIG">
-          <option value="COPY">
-          <option value="DBSIZE">
-          <option value="DECR">
-          <option value="DECRBY">
-          <option value="DEL">
-          <option value="DELEX">
-          <option value="DISCARD">
-          <option value="DUMP">
-          <option value="ECHO">
-          <option value="EVAL">
-          <option value="EVALSHA">
-          <option value="EVALSHA_RO">
-          <option value="EVAL_RO">
-          <option value="EXEC">
-          <option value="EXISTS">
-          <option value="EXPIRE">
-          <option value="EXPIREAT">
-          <option value="EXPIRETIME">
-          <option value="FCALL">
-          <option value="FCALL_RO">
-          <option value="FUNCTION">
-          <option value="GEOADD">
-          <option value="GEODIST">
-          <option value="GEOHASH">
-          <option value="GEOPOS">
-          <option value="GEORADIUS">
-          <option value="GEORADIUSBYMEMBER">
-          <option value="GEORADIUSBYMEMBER_RO">
-          <option value="GEORADIUS_RO">
-          <option value="GEOSEARCH">
-          <option value="GEOSEARCHSTORE">
-          <option value="GET">
-          <option value="GETBIT">
-          <option value="GETDEL">
-          <option value="GETEX">
-          <option value="GETRANGE">
-          <option value="GETSET">
-          <option value="HDEL">
-          <option value="HELLO">
-          <option value="HEXISTS">
-          <option value="HEXPIRE">
-          <option value="HEXPIREAT">
-          <option value="HEXPIRETIME">
-          <option value="HGET">
-          <option value="HGETALL">
-          <option value="HGETDEL">
-          <option value="HGETEX">
-          <option value="HIMPORT">
-          <option value="HINCRBY">
-          <option value="HINCRBYFLOAT">
-          <option value="HKEYS">
-          <option value="HLEN">
-          <option value="HMGET">
-          <option value="HMSET">
-          <option value="HOTKEYS">
-          <option value="HPERSIST">
-          <option value="HPEXPIRE">
-          <option value="HPEXPIREAT">
-          <option value="HPEXPIRETIME">
-          <option value="HPTTL">
-          <option value="HRANDFIELD">
-          <option value="HSCAN">
-          <option value="HSET">
-          <option value="HSETEX">
-          <option value="HSETNX">
-          <option value="HSTRLEN">
-          <option value="HTTL">
-          <option value="HVALS">
-          <option value="INCR">
-          <option value="INCRBY">
-          <option value="INCRBYFLOAT">
-          <option value="INCREX">
-          <option value="INFO">
-          <option value="KEYS">
-          <option value="LASTSAVE">
-          <option value="LATENCY">
-          <option value="LCS">
-          <option value="LINDEX">
-          <option value="LINSERT">
-          <option value="LLEN">
-          <option value="LMOVE">
-          <option value="LMOVEM">
-          <option value="LMPOP">
-          <option value="LOLWUT">
-          <option value="LPOP">
-          <option value="LPOS">
-          <option value="LPUSH">
-          <option value="LPUSHX">
-          <option value="LRANGE">
-          <option value="LREM">
-          <option value="LSET">
-          <option value="LTRIM">
-          <option value="MEMORY">
-          <option value="MGET">
-          <option value="MIGRATE">
-          <option value="MODULE">
-          <option value="MOVE">
-          <option value="MSET">
-          <option value="MSETEX">
-          <option value="MSETNX">
-          <option value="MULTI">
-          <option value="OBJECT">
-          <option value="PERSIST">
-          <option value="PEXPIRE">
-          <option value="PEXPIREAT">
-          <option value="PEXPIRETIME">
-          <option value="PFADD">
-          <option value="PFCOUNT">
-          <option value="PFMERGE">
-          <option value="PING">
-          <option value="PSETEX">
-          <option value="PSUBSCRIBE">
-          <option value="PTTL">
-          <option value="PUBLISH">
-          <option value="PUBSUB">
-          <option value="PUNSUBSCRIBE">
-          <option value="RANDOMKEY">
-          <option value="READONLY">
-          <option value="READWRITE">
-          <option value="RENAME">
-          <option value="RENAMENX">
-          <option value="RESTORE">
-          <option value="ROLE">
-          <option value="RPOP">
-          <option value="RPOPLPUSH">
-          <option value="RPUSH">
-          <option value="RPUSHX">
-          <option value="SADD">
-          <option value="SADDEX">
-          <option value="SCAN">
-          <option value="SCARD">
-          <option value="SCRIPT">
-          <option value="SDIFF">
-          <option value="SDIFFCARD">
-          <option value="SDIFFSTORE">
-          <option value="SELECT">
-          <option value="SET">
-          <option value="SETBIT">
-          <option value="SETEX">
-          <option value="SETNX">
-          <option value="SETRANGE">
-          <option value="SEXPIRE">
-          <option value="SEXPIREAT">
-          <option value="SEXPIRETIME">
-          <option value="SINTER">
-          <option value="SINTERCARD">
-          <option value="SINTERSTORE">
-          <option value="SISMEMBER">
-          <option value="SLOWLOG">
-          <option value="SMEMBERS">
-          <option value="SMISMEMBER">
-          <option value="SMOVE">
-          <option value="SORT">
-          <option value="SORT_RO">
-          <option value="SPERSIST">
-          <option value="SPEXPIRE">
-          <option value="SPEXPIREAT">
-          <option value="SPEXPIRETIME">
-          <option value="SPOP">
-          <option value="SPTTL">
-          <option value="SPUBLISH">
-          <option value="SRANDMEMBER">
-          <option value="SREM">
-          <option value="SSCAN">
-          <option value="SSUBSCRIBE">
-          <option value="STRLEN">
-          <option value="STTL">
-          <option value="SUBSCRIBE">
-          <option value="SUBSTR">
-          <option value="SUNION">
-          <option value="SUNIONCARD">
-          <option value="SUNIONSTORE">
-          <option value="SUNSUBSCRIBE">
-          <option value="SWAPDB">
-          <option value="TIME">
-          <option value="TOUCH">
-          <option value="TTL">
-          <option value="TYPE">
-          <option value="UNLINK">
-          <option value="UNSUBSCRIBE">
-          <option value="UNWATCH">
-          <option value="VADD">
-          <option value="VCARD">
-          <option value="VDIM">
-          <option value="VEMB">
-          <option value="VGETATTR">
-          <option value="VINFO">
-          <option value="VISMEMBER">
-          <option value="VLINKS">
-          <option value="VRANDMEMBER">
-          <option value="VRANGE">
-          <option value="VREM">
-          <option value="VSETATTR">
-          <option value="VSIM">
-          <option value="WAIT">
-          <option value="WAITAOF">
-          <option value="WATCH">
-          <option value="XACK">
-          <option value="XACKDEL">
-          <option value="XADD">
-          <option value="XAUTOCLAIM">
-          <option value="XCFGSET">
-          <option value="XCLAIM">
-          <option value="XDEL">
-          <option value="XDELEX">
-          <option value="XGROUP">
-          <option value="XINFO">
-          <option value="XLEN">
-          <option value="XNACK">
-          <option value="XPENDING">
-          <option value="XRANGE">
-          <option value="XREAD">
-          <option value="XREADGROUP">
-          <option value="XREVRANGE">
-          <option value="XSETID">
-          <option value="XTRIM">
-          <option value="ZADD">
-          <option value="ZCARD">
-          <option value="ZCOUNT">
-          <option value="ZDIFF">
-          <option value="ZDIFFSTORE">
-          <option value="ZINCRBY">
-          <option value="ZINTER">
-          <option value="ZINTERCARD">
-          <option value="ZINTERSTORE">
-          <option value="ZLEXCOUNT">
-          <option value="ZMOVE">
-          <option value="ZMOVEMEMBER">
-          <option value="ZMPOP">
-          <option value="ZMSCORE">
-          <option value="ZPOPMAX">
-          <option value="ZPOPMIN">
-          <option value="ZRANDMEMBER">
-          <option value="ZRANGE">
-          <option value="ZRANGEBYLEX">
-          <option value="ZRANGEBYSCORE">
-          <option value="ZRANGESTORE">
-          <option value="ZRANK">
-          <option value="ZREM">
-          <option value="ZREMRANGEBYLEX">
-          <option value="ZREMRANGEBYRANK">
-          <option value="ZREMRANGEBYSCORE">
-          <option value="ZREVRANGE">
-          <option value="ZREVRANGEBYLEX">
-          <option value="ZREVRANGEBYSCORE">
-          <option value="ZREVRANK">
-          <option value="ZSCAN">
-          <option value="ZSCORE">
-          <option value="ZUNION">
-          <option value="ZUNIONSTORE">
-          <option value="ARCOUNT">
-          <option value="ARDEL">
-          <option value="ARDELRANGE">
-          <option value="ARGET">
-          <option value="ARGETRANGE">
-          <option value="ARGREP">
-          <option value="ARINFO">
-          <option value="ARINSERT">
-          <option value="ARLASTITEMS">
-          <option value="ARLEN">
-          <option value="ARMGET">
-          <option value="ARMSET">
-          <option value="ARNEXT">
-          <option value="AROP">
-          <option value="ARRING">
-          <option value="ARSCAN">
-          <option value="ARSEEK">
-          <option value="ARSET">
-          <option value="BF.ADD">
-          <option value="BF.CARD">
-          <option value="BF.DEBUG">
-          <option value="BF.EXISTS">
-          <option value="BF.INFO">
-          <option value="BF.INSERT">
-          <option value="BF.LOADCHUNK">
-          <option value="BF.MADD">
-          <option value="BF.MEXISTS">
-          <option value="BF.RESERVE">
-          <option value="BF.SCANDUMP">
-          <option value="CF.ADD">
-          <option value="CF.ADDNX">
-          <option value="CF.COMPACT">
-          <option value="CF.COUNT">
-          <option value="CF.DEBUG">
-          <option value="CF.DEL">
-          <option value="CF.EXISTS">
-          <option value="CF.INFO">
-          <option value="CF.INSERT">
-          <option value="CF.INSERTNX">
-          <option value="CF.LOADCHUNK">
-          <option value="CF.MEXISTS">
-          <option value="CF.RESERVE">
-          <option value="CF.SCANDUMP">
-          <option value="CMS.INCRBY">
-          <option value="CMS.INFO">
-          <option value="CMS.INITBYDIM">
-          <option value="CMS.INITBYPROB">
-          <option value="CMS.MERGE">
-          <option value="CMS.QUERY">
-          <option value="FT.ADD">
-          <option value="FT.AGGREGATE">
-          <option value="FT.ALIASADD">
-          <option value="FT.ALIASDEL">
-          <option value="FT.ALIASLIST">
-          <option value="FT.ALIASUPDATE">
-          <option value="FT.ALTER">
-          <option value="FT.CREATE">
-          <option value="FT.CURSOR">
-          <option value="FT.DEL">
-          <option value="FT.DICTADD">
-          <option value="FT.DICTDEL">
-          <option value="FT.DICTDUMP">
-          <option value="FT.DROP">
-          <option value="FT.EXPLAIN">
-          <option value="FT.EXPLAINCLI">
-          <option value="FT.GET">
-          <option value="FT.HYBRID">
-          <option value="FT.INFO">
-          <option value="FT.MGET">
-          <option value="FT.PROFILE">
-          <option value="FT.SAFEADD">
-          <option value="FT.SEARCH">
-          <option value="FT.SPELLCHECK">
-          <option value="FT.SUGADD">
-          <option value="FT.SUGDEL">
-          <option value="FT.SUGGET">
-          <option value="FT.SUGLEN">
-          <option value="FT.SYNADD">
-          <option value="FT.SYNDUMP">
-          <option value="FT.SYNUPDATE">
-          <option value="FT.TAGVALS">
-          <option value="JSON.ARRAPPEND">
-          <option value="JSON.ARRINDEX">
-          <option value="JSON.ARRINSERT">
-          <option value="JSON.ARRLEN">
-          <option value="JSON.ARRPOP">
-          <option value="JSON.ARRTRIM">
-          <option value="JSON.CLEAR">
-          <option value="JSON.DEBUG">
-          <option value="JSON.DEL">
-          <option value="JSON.FORGET">
-          <option value="JSON.GET">
-          <option value="JSON.MERGE">
-          <option value="JSON.MGET">
-          <option value="JSON.MSET">
-          <option value="JSON.NUMINCRBY">
-          <option value="JSON.NUMMULTBY">
-          <option value="JSON.NUMPOWBY">
-          <option value="JSON.OBJKEYS">
-          <option value="JSON.OBJLEN">
-          <option value="JSON.RESP">
-          <option value="JSON.SET">
-          <option value="JSON.STRAPPEND">
-          <option value="JSON.STRLEN">
-          <option value="JSON.TOGGLE">
-          <option value="JSON.TYPE">
-          <option value="TDIGEST.ADD">
-          <option value="TDIGEST.BYRANK">
-          <option value="TDIGEST.BYREVRANK">
-          <option value="TDIGEST.CDF">
-          <option value="TDIGEST.CREATE">
-          <option value="TDIGEST.INFO">
-          <option value="TDIGEST.MAX">
-          <option value="TDIGEST.MERGE">
-          <option value="TDIGEST.MIN">
-          <option value="TDIGEST.QUANTILE">
-          <option value="TDIGEST.RANK">
-          <option value="TDIGEST.RESET">
-          <option value="TDIGEST.REVRANK">
-          <option value="TDIGEST.TRIMMED_MEAN">
-          <option value="TOPK.ADD">
-          <option value="TOPK.COUNT">
-          <option value="TOPK.INCRBY">
-          <option value="TOPK.INFO">
-          <option value="TOPK.LIST">
-          <option value="TOPK.QUERY">
-          <option value="TOPK.RESERVE">
-          <option value="TS.ADD">
-          <option value="TS.ALTER">
-          <option value="TS.CREATE">
-          <option value="TS.CREATERULE">
-          <option value="TS.DECRBY">
-          <option value="TS.DEL">
-          <option value="TS.DELETERULE">
-          <option value="TS.GET">
-          <option value="TS.INCRBY">
-          <option value="TS.INFO">
-          <option value="TS.MADD">
-          <option value="TS.MGET">
-          <option value="TS.MRANGE">
-          <option value="TS.MREVRANGE">
-          <option value="TS.NRANGE">
-          <option value="TS.NREVRANGE">
-          <option value="TS.QUERYINDEX">
-          <option value="TS.QUERYLABELS">
-          <option value="TS.RANGE">
-          <option value="TS.READ">
-          <option value="TS.REVRANGE">
       </datalist>
   </div>
   <div class="form-row">
@@ -2625,8 +2038,7 @@
         validate: function (v) {
           // Mandatory in Function mode. Reads the live select when the
           // editor is open, the saved value during flow validation.
-          var mode = $("#node-input-mode").length ? $("#node-input-mode").val() : this.mode;
-          return (mode || "script") !== "function" || /\S/.test(v || "");
+          return RedisEditor.validateLuaFname(v, this.mode);
         },
       },
     },
@@ -2674,35 +2086,6 @@
         }
       };
 
-      // Starter templates. Switching mode only swaps the editor content
-      // while it is still pristine (the other mode's untouched template),
-      // so user-written code is never clobbered.
-      var SCRIPT_TEMPLATE = "\nreturn nil";
-      var FUNCTION_TEMPLATE = [
-        "#!lua name=mylib",
-        "",
-        "redis.register_function('myfunc', function(keys, args)",
-        "  return 'Hello, world!'",
-        "end)",
-      ].join("\n");
-
-      function seedTemplateForMode(isFunction) {
-        if (!that.editor) {
-          return;
-        }
-        var current = that.editor.getValue().trim();
-        if (isFunction && (current === "" || current === SCRIPT_TEMPLATE.trim())) {
-          that.editor.setValue(FUNCTION_TEMPLATE, -1);
-          if (!/\S/.test($("#node-input-fname").val() || "")) {
-            // trigger("change") makes Node-RED revalidate so the
-            // required-field error styling clears immediately.
-            $("#node-input-fname").val("myfunc").trigger("change");
-          }
-        } else if (!isFunction && current === FUNCTION_TEMPLATE.trim()) {
-          that.editor.setValue(SCRIPT_TEMPLATE, -1);
-        }
-      }
-
       // Script mode shows the Stored checkbox; Function mode shows the
       // Function name field and relabels the editor as the library source.
       function updateLuaModeVisibility() {
@@ -2710,7 +2093,7 @@
         $("#redis-lua-fname-row").toggle(isFunction);
         $("#redis-lua-stored-row").toggle(!isFunction);
         $("#redis-lua-editor-label").text(isFunction ? "Lua Library" : "Lua Script");
-        seedTemplateForMode(isFunction);
+        RedisEditor.seedTemplateForMode(that.editor, isFunction);
         // Showing/hiding rows changes the space left for the editor.
         that.resizeLuaEditor();
       }
@@ -2731,48 +2114,7 @@
         editor: this.editor,
         mode: "ace/mode/lua",
         ext: "lua",
-        fields: [
-          "name",
-          "keyval",
-          "fname",
-          {
-            name: "mode",
-            get: function () {
-              return $("#node-input-mode").val();
-            },
-            set: function (val) {
-              $("#node-input-mode").val(val || "script");
-              updateLuaModeVisibility();
-            },
-          },
-          {
-            name: "stored",
-            get: function () {
-              return $("#node-input-stored").is(":checked") ? "true" : "false";
-            },
-            set: function (val) {
-              $("#node-input-stored").prop("checked", val === "true");
-            },
-          },
-          {
-            name: "readonly",
-            get: function () {
-              return $("#node-input-readonly").is(":checked") ? "true" : "false";
-            },
-            set: function (val) {
-              $("#node-input-readonly").prop("checked", val === "true");
-            },
-          },
-          {
-            name: "block",
-            get: function () {
-              return $("#node-input-block").is(":checked") ? "true" : "false";
-            },
-            set: function (val) {
-              $("#node-input-block").prop("checked", val === "true");
-            },
-          },
-        ],
+        fields: RedisEditor.luaLibraryFields(updateLuaModeVisibility),
       });
       this.editor.focus();
     },
