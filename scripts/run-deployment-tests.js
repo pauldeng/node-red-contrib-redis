@@ -3,7 +3,7 @@
 // Usage: node scripts/run-deployment-tests.js [deployment ...]
 // With no arguments every deployment runs (plus MemoryDB when MEMORYDB_ENABLED=1); with names,
 // only those run (CI uses this for one matrix job per deployment). TEST_COVERAGE=1 adds
-// redis.js coverage to the summary.
+// runtime (redis.js and lib/) coverage to the summary.
 
 const path = require("node:path");
 const fs = require("node:fs/promises");

@@ -8,6 +8,7 @@
   },
   "files": [
     "redis.js",
+    "lib",
     "redis.html",
     "icons",
     "examples",

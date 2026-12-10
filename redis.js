@@ -1,14 +1,21 @@
+const path = require("node:path");
+const { setTimeout: timerSleep } = require("node:timers/promises");
+const { EventEmitter, on, once } = require("node:events");
+const { createConnections, isClusterConnection } = require("./lib/connections");
+const { registerDiagnostics } = require("./lib/diagnostics");
+const {
+  dispatchCommandName,
+  evaluateConnectionOptions,
+  mergeSecrets,
+  parseSecrets,
+  toPairs,
+  xaddFields,
+} = require("./lib/args");
+
 module.exports = function (RED) {
   "use strict";
-  const Redis = require("ioredis");
-  const path = require("node:path");
-  const { setTimeout: timerSleep } = require("node:timers/promises");
-  const { EventEmitter, on, once } = require("node:events");
-  let connections = {};
-  let usedConn = {};
+  const { attachStatusListeners, disconnect, getConn } = createConnections();
 
-  const GRACEFUL_QUIT_TIMEOUT_MS = 2000;
-  const TEST_CONNECTION_TIMEOUT_MS = 10000;
   const BLOCKING_RETRY_BASE_MS = 250;
   const BLOCKING_RETRY_CAP_MS = 5000;
 
@@ -20,424 +27,10 @@ module.exports = function (RED) {
     return Math.floor(half + Math.random() * half);
   }
 
-  // XREADGROUP replies are [[stream, [[id, fields]]]] pairs under legacy mapping but a
-  // stream-keyed Map/object under replyMapping "resp3". Normalize to the pair shape.
-  function toPairs(value) {
-    if (value instanceof Map) return Array.from(value.entries());
-    if (value && typeof value === "object" && !Array.isArray(value)) return Object.entries(value);
-    return value;
-  }
-
   // Interruptible backoff sleep: the node's close handler aborts the signal, which rejects
   // with an AbortError that the retry loops catch.
   async function blockingSleep(ms, signal) {
     await timerSleep(ms, undefined, { signal });
-  }
-
-  // Attaches ioredis connection-event listeners to drive node.status.
-  // Returns a cleanup function that removes all attached listeners.
-  // onReady is optional; defaults to showing green "connected".
-  function attachStatusListeners(node, client, onReady) {
-    // Shared config connections can legitimately have many node status listeners.
-    client.setMaxListeners(0);
-    var _onReady =
-      onReady ||
-      function () {
-        node.status({ fill: "green", shape: "dot", text: "connected" });
-      };
-    var onError = function (e) {
-      node.status({ fill: "red", shape: "ring", text: e.message });
-    };
-    var onClose = function () {
-      node.status({ fill: "yellow", shape: "ring", text: "disconnected" });
-    };
-    var onReconnecting = function () {
-      node.status({ fill: "yellow", shape: "ring", text: "reconnecting" });
-    };
-    var onEnd = function () {
-      node.status({ fill: "red", shape: "ring", text: "disconnected" });
-    };
-
-    client.on("ready", _onReady);
-    client.on("error", onError);
-    client.on("close", onClose);
-    client.on("reconnecting", onReconnecting);
-    client.on("end", onEnd);
-
-    // Set status immediately based on the client's current state (handles shared connections).
-    var s = client.status;
-    if (s === "ready") {
-      _onReady();
-    } else if (s === "end") {
-      onEnd();
-    } else if (s === "reconnecting") {
-      onReconnecting();
-    } else {
-      node.status({ fill: "yellow", shape: "ring", text: "connecting" });
-    }
-
-    return function () {
-      client.removeListener("ready", _onReady);
-      client.removeListener("error", onError);
-      client.removeListener("close", onClose);
-      client.removeListener("reconnecting", onReconnecting);
-      client.removeListener("end", onEnd);
-    };
-  }
-
-  function buildClusterClient(clusterOptions, clientOptions) {
-    if (Array.isArray(clusterOptions)) {
-      var identityNode = clusterOptions.find(function (nodeOptions) {
-        return nodeOptions && nodeOptions.dnsLookupStrategy === "identity";
-      });
-      var authNode = clusterOptions.find(function (nodeOptions) {
-        return (
-          nodeOptions &&
-          (nodeOptions.username ||
-            nodeOptions.password ||
-            Object.prototype.hasOwnProperty.call(nodeOptions, "tls"))
-        );
-      });
-      var startupNodes = clusterOptions.map(function (nodeOptions) {
-        var startupNode = Object.assign({}, nodeOptions);
-        delete startupNode.dnsLookupStrategy;
-        return startupNode;
-      });
-
-      var clusterClientOptions = Object.assign({}, clientOptions || {});
-      if (authNode) {
-        clusterClientOptions.redisOptions = Object.assign(
-          {},
-          clusterClientOptions.redisOptions || {}
-        );
-        if (authNode.username) {
-          clusterClientOptions.redisOptions.username = authNode.username;
-        }
-        if (authNode.password) {
-          clusterClientOptions.redisOptions.password = authNode.password;
-        }
-        if (Object.prototype.hasOwnProperty.call(authNode, "tls")) {
-          clusterClientOptions.redisOptions.tls = authNode.tls === true ? {} : authNode.tls;
-        }
-      }
-
-      if (identityNode) {
-        clusterClientOptions.dnsLookup = function (address, callback) {
-          callback(null, address);
-        };
-        clusterClientOptions.redisOptions = clusterClientOptions.redisOptions || {};
-        if (!Object.prototype.hasOwnProperty.call(clusterClientOptions.redisOptions, "tls")) {
-          clusterClientOptions.redisOptions.tls = {};
-        }
-      }
-
-      return new Redis.Cluster(startupNodes, clusterClientOptions);
-    }
-    if (clientOptions) {
-      return new Redis.Cluster(clusterOptions, clientOptions);
-    }
-    return new Redis.Cluster(clusterOptions);
-  }
-
-  function isClusterConnection(options, cluster) {
-    return cluster === true || cluster === "true" || Array.isArray(options);
-  }
-
-  function buildRedisClient(options, cluster) {
-    if (isClusterConnection(options, cluster)) {
-      return buildClusterClient(options);
-    }
-    return new Redis(withMaintNotificationsCompat(options));
-  }
-
-  // ioredis 6.1 pauses writes during a maintenance handoff (MOVING). With the user option
-  // enableOfflineQueue:false that rejects a write on a ready client, which 3.x did not do.
-  // Keep the 3.x behavior unless the user chose a maintNotifications value.
-  function withMaintNotificationsCompat(options) {
-    if (
-      options &&
-      typeof options === "object" &&
-      options.enableOfflineQueue === false &&
-      !("maintNotifications" in options)
-    ) {
-      return Object.assign({}, options, { maintNotifications: "disabled" });
-    }
-    return options;
-  }
-
-  // Test-connection limits (R11). The route answers within TEST_CONNECTION_TIMEOUT_MS whatever
-  // the user's options say, and the capped ioredis timeouts bound the cleanup afterwards.
-  const TEST_TIMEOUT_CAPS = {
-    connectTimeout: 5000,
-    commandTimeout: 5000,
-    sentinelCommandTimeout: 5000,
-    disconnectTimeout: 2000,
-    slotsRefreshTimeout: 5000,
-  };
-  const TEST_NULL_RETRY = ["retryStrategy", "sentinelRetryStrategy", "clusterRetryStrategy"];
-  const TEST_EVENTS = [
-    "wait",
-    "connecting",
-    "connect",
-    "ready",
-    "close",
-    "reconnecting",
-    "end",
-    "error",
-  ];
-  // R8: the only error text the route ever returns or logs. Never free text from an error.
-  const TEST_ERROR_MESSAGES = {
-    ECONNREFUSED: "Connection refused",
-    ENOTFOUND: "Host not found",
-    ECONNRESET: "Connection reset",
-    ETIMEDOUT: "Connection timed out",
-    TIMEOUT: "The test did not finish in time",
-    NOAUTH: "Authentication failed",
-    WRONGPASS: "Authentication failed",
-    NOPERM: "Permission denied",
-    BAD_PONG: "Redis did not answer PING with PONG",
-    ROLE_MISMATCH: "Redis reports another role than requested",
-    INVALID_OPTIONS: "Invalid connection options",
-    CONNECTION_FAILED: "Connection failed",
-  };
-
-  function testErrorCode(err) {
-    const raw = err && typeof err.code === "string" ? err.code : "";
-    if (Object.hasOwn(TEST_ERROR_MESSAGES, raw)) {
-      return raw;
-    }
-    const message = String((err && err.message) || "");
-    const first = message.split(/[\s:]/)[0];
-    if (err && err.name === "ReplyError" && Object.hasOwn(TEST_ERROR_MESSAGES, first)) {
-      return first;
-    }
-    if (/timed out|timeout/i.test(message)) {
-      return "ETIMEDOUT";
-    }
-    return "CONNECTION_FAILED";
-  }
-
-  // Clamps the timeouts that are present (all of them when `fill`) and nulls the retry
-  // strategies, so a failed test never reconnects.
-  function capTestOptions(options, fill) {
-    const out = Object.assign({}, options);
-    for (const [key, cap] of Object.entries(TEST_TIMEOUT_CAPS)) {
-      if (fill || key in out) {
-        out[key] = typeof out[key] === "number" && out[key] > 0 ? Math.min(out[key], cap) : cap;
-      }
-    }
-    for (const key of TEST_NULL_RETRY) {
-      if (fill || key in out) {
-        out[key] = null;
-      }
-    }
-    return out;
-  }
-
-  function buildTestRedisClient(options, cluster) {
-    if (isClusterConnection(options, cluster)) {
-      const seeds = Array.isArray(options)
-        ? options.map((seed) => capTestOptions(seed, false))
-        : options;
-      return buildClusterClient(
-        seeds,
-        capTestOptions(
-          { lazyConnect: true, redisOptions: capTestOptions({ maxRetriesPerRequest: 1 }, true) },
-          true
-        )
-      );
-    }
-    const caps = { lazyConnect: true, maxRetriesPerRequest: 1 };
-    if (typeof options === "string") {
-      // The options object comes first: ioredis keeps the first value of each key, so the
-      // caps win over URI query values, and the rediss:// TLS default still applies.
-      return new Redis(capTestOptions(caps, true), options);
-    }
-    const capped = capTestOptions(Object.assign(caps, options), true);
-    capped.lazyConnect = true;
-    return new Redis(capped);
-  }
-
-  function normalizeEnvName(value) {
-    var name = String(value || "").trim();
-    var match = name.match(/^\${([^}]+)}$/);
-    return match ? match[1] : name;
-  }
-
-  function evaluateConnectionOptions(value, valueType, node) {
-    valueType = valueType || "json";
-    if (valueType === "env") {
-      var envName = normalizeEnvName(value);
-      if (!envName) {
-        var missingNameError = new Error("Environment variable name is required");
-        missingNameError.statusCode = 400;
-        throw missingNameError;
-      }
-      // The name is echoed in messages: a pasted URI or password must not become one.
-      if (!/^[A-Za-z_]\w*$/.test(envName)) {
-        var badNameError = new Error("Environment variable name is not valid");
-        badNameError.statusCode = 400;
-        throw badNameError;
-      }
-      var envValue = RED.util.getSetting(node, envName);
-      if (envValue === undefined) {
-        var envError = new Error("Environment variable " + envName + " is not set");
-        envError.statusCode = 400;
-        throw envError;
-      }
-      value = envValue;
-    }
-    if (typeof value === "string") {
-      try {
-        return JSON.parse(value);
-      } catch (e) {
-        if (valueType === "env") {
-          return value;
-        }
-        // No parser detail: it can quote part of the value, which may hold a secret.
-        e.statusCode = 400;
-        e.message = "Invalid Redis connection JSON";
-        throw e;
-      }
-    }
-    return value;
-  }
-
-  function testFailure(code, ctx, started) {
-    return {
-      success: false,
-      code: code,
-      message: "Connection test failed: " + TEST_ERROR_MESSAGES[code],
-      durationMs: Date.now() - started,
-      events: ctx.events,
-    };
-  }
-
-  function isSentinelOptions(options, cluster) {
-    return (
-      !isClusterConnection(options, cluster) &&
-      !!options &&
-      typeof options === "object" &&
-      Array.isArray(options.sentinels)
-    );
-  }
-
-  // ioredis skips its own role check when INFO is denied or disabled, so a sentinel config
-  // always asks ROLE itself. Returns false when ROLE is unavailable, throws on a mismatch.
-  async function verifySentinelRole(client, options) {
-    const expected = options.role === "slave" ? "slave" : "master";
-    let reply;
-    try {
-      reply = await client.call("ROLE");
-    } catch (err) {
-      if (err && err.name === "ReplyError") {
-        return false;
-      }
-      throw err;
-    }
-    if (!Array.isArray(reply) || reply[0] !== expected) {
-      throw Object.assign(new Error("role mismatch"), { code: "ROLE_MISMATCH" });
-    }
-    return true;
-  }
-
-  // Runs one connect + PING cycle. Always leaves the temporary client closed.
-  async function testRedisConnection(options, cluster, ctx, started) {
-    const client = buildTestRedisClient(options, cluster);
-    ctx.client = client;
-    for (const name of TEST_EVENTS) {
-      client.on(name, (value) => {
-        ctx.events.push({ event: name, atMs: Date.now() - started });
-        if (name === "error") {
-          ctx.lastError = value;
-        }
-      });
-    }
-    let closed = false;
-    try {
-      if (client.status !== "ready") {
-        await client.connect();
-      }
-      const response = await client.ping();
-      if (response !== "PONG") {
-        throw Object.assign(new Error("bad PONG"), { code: "BAD_PONG" });
-      }
-      const result = { success: true, response: "PONG" };
-      if (isSentinelOptions(options, cluster)) {
-        result.roleVerified = await verifySentinelRole(client, options);
-      }
-      await gracefulQuit(client);
-      closed = true;
-      result.message = "Connection test passed: PING -> PONG";
-      result.durationMs = Date.now() - started;
-      result.events = ctx.events;
-      return result;
-    } finally {
-      if (!closed && client.status !== "end") {
-        try {
-          client.disconnect();
-        } catch (_) {}
-      }
-    }
-  }
-
-  function logConnectionTestError(node, source, result) {
-    const text = [
-      "redis-config test connection failed",
-      "code: " + result.code,
-      "message: " + result.message,
-      "options: " + source,
-      "events: " + result.events.map((e) => e.event + "@" + e.atMs + "ms").join(", "),
-    ].join("\n");
-    if (node && typeof node.error === "function") {
-      node.error(text, { topic: "redis-config test connection" });
-    } else {
-      RED.log.warn(text);
-    }
-  }
-
-  // Secret merge for redis-config. MUST stay in sync with mergeSecrets in
-  // redis.html (editor): same paths — single/sentinel `password`, sentinel
-  // `sentinelPassword`, cluster per-node `nodes[i]`. extractSecrets lives only
-  // in the editor (oneditsave); the runtime only re-injects credentials.
-  function mergeSecrets(options, secrets) {
-    if (!secrets || typeof secrets !== "object") {
-      return options;
-    }
-    if (Array.isArray(options)) {
-      if (Array.isArray(secrets.nodes)) {
-        secrets.nodes.forEach(function (pw, i) {
-          if (pw && options[i]) {
-            options[i].password = pw;
-          }
-        });
-      }
-      return options;
-    }
-    if (options && typeof options === "object") {
-      if (Array.isArray(options.sentinels)) {
-        if (secrets.password) {
-          options.password = secrets.password;
-        }
-        if (secrets.sentinelPassword) {
-          options.sentinelPassword = secrets.sentinelPassword;
-        }
-      } else if (secrets.password) {
-        options.password = secrets.password;
-      }
-    }
-    return options;
-  }
-
-  function parseSecrets(value) {
-    if (!value) {
-      return {};
-    }
-    try {
-      return JSON.parse(value) || {};
-    } catch (e) {
-      return {};
-    }
   }
 
   function RedisConfig(n) {
@@ -446,7 +39,12 @@ module.exports = function (RED) {
     this.cluster = isClusterConnection(undefined, n.cluster);
     this.optionsType = n.optionsType || "json";
     try {
-      this.options = evaluateConnectionOptions(n.options, this.optionsType, this);
+      this.options = evaluateConnectionOptions(
+        n.options,
+        this.optionsType,
+        this,
+        RED.util.getSetting
+      );
       if (this.optionsType !== "env") {
         this.options = mergeSecrets(
           this.options,
@@ -465,70 +63,7 @@ module.exports = function (RED) {
     },
   });
 
-  RED.httpAdmin.post(
-    "/redis-config/test",
-    RED.auth.needsPermission("redis-config.write"),
-    async function (req, res) {
-      const body = req.body || {};
-      const node = body.id ? RED.nodes.getNode(body.id) : null;
-      const started = Date.now();
-      const ctx = { client: null, events: [], lastError: null };
-      let options;
-      try {
-        options = evaluateConnectionOptions(body.options, body.optionsType, node);
-      } catch (err) {
-        // evaluateConnectionOptions only throws 400 errors with fixed messages.
-        const failure = testFailure("INVALID_OPTIONS", ctx, started);
-        if (err.statusCode === 400) {
-          failure.message = "Connection test failed: " + err.message;
-        }
-        res.status(400).json(failure);
-        return;
-      }
-      const source =
-        body.optionsType === "env" ? "[env:" + normalizeEnvName(body.options) + "]" : "inline JSON";
-      let responded = false;
-      const respond = function (result) {
-        if (responded) {
-          return;
-        }
-        responded = true;
-        res.status(result.success ? 200 : 500).json(result);
-        if (!result.success) {
-          logConnectionTestError(node, source, result);
-        }
-      };
-      // Route deadline: answer at once, then close the client; a late result only closes it.
-      const deadline = AbortSignal.timeout(TEST_CONNECTION_TIMEOUT_MS);
-      const onDeadline = function () {
-        respond(testFailure("TIMEOUT", ctx, started));
-        try {
-          if (ctx.client && ctx.client.status !== "end") {
-            ctx.client.disconnect();
-          }
-        } catch (_) {}
-      };
-      deadline.addEventListener("abort", onDeadline, { once: true });
-      try {
-        respond(
-          await testRedisConnection(
-            options,
-            isClusterConnection(options, body.cluster),
-            ctx,
-            started
-          )
-        );
-      } catch (err) {
-        let code = testErrorCode(err);
-        if (code === "CONNECTION_FAILED" && ctx.lastError) {
-          code = testErrorCode(ctx.lastError);
-        }
-        respond(testFailure(code, ctx, started));
-      } finally {
-        deadline.removeEventListener("abort", onDeadline);
-      }
-    }
-  );
+  registerDiagnostics(RED);
 
   function RedisIn(n) {
     RED.nodes.createNode(this, n);
@@ -845,16 +380,7 @@ module.exports = function (RED) {
       } else {
         try {
           if (node.command === "xadd") {
-            let fields;
-            const p = msg.payload;
-            if (p && typeof p === "object" && !Array.isArray(p)) {
-              fields = Object.entries(p).flat();
-            } else if (Array.isArray(p)) {
-              fields = p;
-            } else {
-              fields = ["value", p != null ? String(p) : ""];
-            }
-            await client.xadd(topic, "*", ...fields);
+            await client.xadd(topic, "*", ...xaddFields(msg.payload));
           } else if (node.command === "zadd") {
             const p = msg.payload;
             if (p && typeof p === "object" && !Array.isArray(p) && "score" in p) {
@@ -879,41 +405,6 @@ module.exports = function (RED) {
     });
   }
   RED.nodes.registerType("redis-out", RedisOut);
-
-  // ioredis registers several command-specific argument and reply transforms under the exact
-  // lowercase command name only (ioredis Command.js / replyTransformers.js): HSET/HMSET/MSET/
-  // MSETNX's field-value object argument mapping, and — guarding RESP3's native map/pair
-  // replies back into the pre-v6 flat "legacy" shape — HRANDFIELD's WITHVALUES pairs, VSIM's
-  // WITHSCORES pairs, XREAD/XREADGROUP's per-stream entries, and the ten ioredis sorted-set
-  // "pair" commands' WITHSCORES pairs. The editor now saves and suggests uppercase command
-  // names, so dispatch through the lowercase spelling whenever the saved command
-  // case-insensitively matches one of these — for every other command (including HGETALL,
-  // whose case-sensitive *reply* transformer is deliberately bypassed by this node today) the
-  // saved command is sent unchanged.
-  const CASE_SENSITIVE_TRANSFORM_COMMANDS = new Set([
-    "hset",
-    "hmset",
-    "mset",
-    "msetnx",
-    "hrandfield",
-    "vsim",
-    "xread",
-    "xreadgroup",
-    "zdiff",
-    "zinter",
-    "zpopmax",
-    "zpopmin",
-    "zunion",
-    "zrandmember",
-    "zrange",
-    "zrangebyscore",
-    "zrevrange",
-    "zrevrangebyscore",
-  ]);
-  function dispatchCommandName(command) {
-    var lower = String(command).toLowerCase();
-    return CASE_SENSITIVE_TRANSFORM_COMMANDS.has(lower) ? lower : command;
-  }
 
   function RedisCmd(n) {
     RED.nodes.createNode(this, n);
@@ -1355,132 +846,4 @@ module.exports = function (RED) {
     });
   }
   RED.nodes.registerType("redis-instance", RedisInstance);
-
-  // Always throws or returns a usable, connected client — never `undefined` — so no
-  // caller ever attaches listeners or handlers to a missing client.
-  function getConn(config, id) {
-    if (connections[id]) {
-      usedConn[id]++;
-      return connections[id];
-    }
-
-    if (!config) {
-      throw new Error(
-        'Missing redis-config: no configuration node found for id "' +
-          id +
-          "\". Check that this node's Server field points to an existing Redis configuration node."
-      );
-    }
-
-    let options = config.options;
-
-    if (!options) {
-      let message =
-        'redis-config "' +
-        (config.name || config.id) +
-        '" has no usable connection options - missing or invalid Options ' +
-        "(are you upgrading from an old version?).";
-      config.error(message, null);
-      throw new Error(message);
-    }
-    try {
-      connections[id] = buildRedisClient(options, config.cluster);
-
-      connections[id].on("error", (e) => {
-        config.error(e, null);
-      });
-
-      if (usedConn[id] === undefined) {
-        usedConn[id] = 1;
-      }
-      return connections[id];
-    } catch (e) {
-      config.error(e.message, null);
-      throw e;
-    }
-  }
-
-  // Sends QUIT so in-flight replies drain before the socket closes.
-  // Skipped when the connection is not ready (bad host, reconnecting) to avoid
-  // queuing a command that can never be sent.
-  // Returns within GRACEFUL_QUIT_TIMEOUT_MS even if QUIT stalls on a half-open peer: ioredis
-  // only settles a stalled QUIT when the socket closes, which can take the user's
-  // disconnectTimeout, so the deadline forces the disconnect and does not wait for that.
-  async function gracefulQuit(client) {
-    if (client.status !== "ready") {
-      if (client.status !== "end") {
-        try {
-          client.disconnect();
-        } catch (e) {}
-      }
-      return;
-    }
-    let timedOut = false;
-    const quitEvents = new EventEmitter();
-    const quit = async function () {
-      try {
-        await client.quit();
-      } catch (e) {
-        // After the deadline the forced close below already ended the client. A second
-        // disconnect() would start a disconnectTimeout timer on a closed socket that nothing
-        // clears.
-        if (!timedOut && client.status !== "end") {
-          try {
-            client.disconnect();
-          } catch (_) {}
-        }
-      }
-      quitEvents.emit("done");
-    };
-    // Not awaited: quit() reaches its first await before it can emit "done".
-    quit();
-    try {
-      await once(quitEvents, "done", { signal: AbortSignal.timeout(GRACEFUL_QUIT_TIMEOUT_MS) });
-    } catch (e) {
-      if (e.name !== "AbortError") {
-        throw e;
-      }
-      // disconnect() ends the socket politely and keeps a timer for up to disconnectTimeout.
-      // QUIT already stalled, so the peer will not answer: destroy the socket now so that no
-      // timer delays the Node-RED shutdown. Take the socket first; disconnect() releases it.
-      timedOut = true;
-      const streams =
-        typeof client.nodes === "function" ? client.nodes().map((n) => n.stream) : [client.stream];
-      try {
-        if (client.status !== "end") {
-          client.disconnect();
-        }
-      } catch (_) {}
-      for (const stream of streams) {
-        if (stream) {
-          stream.destroy();
-        }
-      }
-    }
-  }
-
-  // force=true skips QUIT and disconnects the socket immediately.
-  // Use for blocking connections (BLPOP/XREADGROUP BLOCK 0): QUIT would be
-  // queued behind the in-flight command and never sent, so the timeout would
-  // fire anyway — an immediate disconnect is both faster and correct because
-  // running=false is already set before this is called.
-  async function disconnect(id, force) {
-    if (usedConn[id] !== undefined) {
-      usedConn[id]--;
-    }
-    if (connections[id] && usedConn[id] <= 0) {
-      var client = connections[id];
-      delete connections[id];
-      delete usedConn[id];
-      if (force) {
-        if (client.status !== "end") {
-          try {
-            client.disconnect();
-          } catch (e) {}
-        }
-        return;
-      }
-      await gracefulQuit(client);
-    }
-  }
 };

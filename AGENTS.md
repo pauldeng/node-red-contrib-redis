@@ -4,7 +4,7 @@ Canonical shared entry point for AI coding agents. `CLAUDE.md` imports this file
 Codex read the same guidance.
 
 This project is a Node-RED custom node package implemented in JavaScript ES6+ with Node.js v24 as the working runtime target, Node-RED v5.0.4 as the editor/runtime target, and ioredis v6.0.0 as the Redis client using RESP3 with legacy reply mapping.
-The package registers one Node-RED module entrypoint in `package.json` and is implemented primarily in `redis.js` and `redis.html`.
+The package registers one Node-RED module entrypoint in `package.json` and is implemented in `redis.js` (node constructors), `lib/` (connection registry, test-connection route, pure argument helpers) and `redis.html`.
 
 ## Agents & entry points
 
@@ -36,8 +36,9 @@ For Lua/library-related changes, also read:
 
 ## Runtime architecture rules
 
-The runtime is implemented as one CommonJS Node-RED module exported from `redis.js`.
-Keep that deployment model unless a human explicitly approves a structural split.
+`redis.js` is the one Node-RED entry point. It requires `lib/connections.js` (registry, `getConn`,
+`disconnect`, status listeners), `lib/diagnostics.js` (the `/redis-config/test` route) and
+`lib/args.js` (pure option and argument helpers). Add no other entry point without owner approval.
 
 Current runtime node types:
 
@@ -92,7 +93,7 @@ Use modern JavaScript, but keep compatibility with the current code style:
 - explicit `done(err)` or `node.error(err, msg)` paths
 - avoid hidden control flow
 - **Always write asynchronous code with `async`/`await` + `try`/`catch` — in runtime
-  (`redis.js`) AND tests. Never use `.then()/.catch()` Promise chains, and never add
+  (`redis.js`, `lib/`) AND tests. Never use `.then()/.catch()` Promise chains, and never add
   callback-style ioredis calls.** ioredis methods return a promise when called without a
   callback (`const res = await client.eval(args)`; `await client.function("load", ...)`).
   Node-RED handlers may be `async function (msg, send, done)`; surface errors with

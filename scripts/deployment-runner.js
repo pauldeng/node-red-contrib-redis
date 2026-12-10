@@ -272,11 +272,15 @@ async function logServerVersion(options, label, expectedEngine) {
 // --test-concurrency=1 keeps spec files running one at a time: they share one live
 // Redis/Valkey server per deployment and mutate global server state (CONFIG SET, ACL
 // users, SLOWLOG), so concurrent files would race on that shared state.
-// TEST_COVERAGE=1 adds node's built-in coverage for redis.js only.
+// TEST_COVERAGE=1 adds node's built-in coverage for the runtime: redis.js and lib/.
 async function runNodeTest(specs, env) {
   const args = ["--test", "--test-concurrency=1"];
   if (process.env.TEST_COVERAGE === "1") {
-    args.push("--experimental-test-coverage", "--test-coverage-include=redis.js");
+    args.push(
+      "--experimental-test-coverage",
+      "--test-coverage-include=redis.js",
+      "--test-coverage-include=lib/**"
+    );
   }
   const { code, output } = await exec(process.execPath, args.concat(specs), {
     env,
@@ -288,7 +292,7 @@ async function runNodeTest(specs, env) {
     const match = new RegExp(`(?:^|\\n)(?:#|ℹ) ${label} (\\d+)`).exec(text);
     return match ? Number(match[1]) : 0;
   };
-  const cov = /redis\.js\s*\|\s*([\d.]+)\s*\|\s*([\d.]+)\s*\|\s*([\d.]+)/.exec(text);
+  const cov = /all files\s*\|\s*([\d.]+)\s*\|\s*([\d.]+)\s*\|\s*([\d.]+)/.exec(text);
   return {
     code,
     pass: count("pass"),
@@ -355,7 +359,7 @@ function printSummary(results) {
     r.status === "SKIP" ? "-" : seconds(r.startMs),
     r.coverage ? `${r.coverage.lines} / ${r.coverage.branches} / ${r.coverage.functions}` : "-",
   ]);
-  const header = ["deployment", "result", "pass", "fail", "tests", "startup", "redis.js l/b/f %"];
+  const header = ["deployment", "result", "pass", "fail", "tests", "startup", "runtime l/b/f %"];
   const widths = header.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i].length)));
   const line = (cells) =>
     cells

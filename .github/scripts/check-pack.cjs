@@ -5,10 +5,17 @@ const manifest = (() => {
   return Array.isArray(parsed) ? parsed[0] : Object.values(parsed)[0];
 })();
 const allowed =
-  /^(CHANGELOG\.md|LICENSE|README\.md|package\.json|redis\.(?:js|html))$|^(?:icons|examples|docs\/assets\/readme)\//;
+  /^(CHANGELOG\.md|LICENSE|README\.md|package\.json|redis\.(?:js|html))$|^(?:icons|examples|lib|docs\/assets\/readme)\//;
 const paths = manifest.files.map((file) => file.path);
 const unexpected = paths.filter((file) => !allowed.test(file));
-const missing = ["package.json", "redis.js", "redis.html"].filter((file) => !paths.includes(file));
+const missing = [
+  "package.json",
+  "redis.js",
+  "redis.html",
+  "lib/args.js",
+  "lib/connections.js",
+  "lib/diagnostics.js",
+].filter((file) => !paths.includes(file));
 if (missing.length > 0) {
   throw new Error(`Missing package files: ${missing.join(", ")}`);
 }
