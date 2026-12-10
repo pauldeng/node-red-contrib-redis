@@ -13,6 +13,7 @@ jobs:
   static:
     name: Static checks
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -25,8 +26,22 @@ jobs:
       - run: npm pack --dry-run
 
   redis-matrix:
-    name: Redis deployment tests
+    name: Deployment tests (${{ matrix.deployment }})
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        deployment:
+          - single-noauth
+          - single-auth
+          - single-unix
+          - cluster-auth
+          - sentinel-auth
+          - valkey-noauth
+          - valkey-auth
+          - valkey-cluster-auth
+          - valkey-sentinel-auth
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -34,11 +49,18 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - run: npm test
+      - run: npm test -- ${{ matrix.deployment }}
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-logs-${{ matrix.deployment }}
+          path: test-results/deployment-logs/
+          if-no-files-found: ignore
 
   editor:
     name: Node-RED editor tests
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -48,3 +70,9 @@ jobs:
       - run: npm ci
       - run: npx playwright install --with-deps chromium
       - run: npm run test:playwright
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-logs-playwright-editor
+          path: test-results/deployment-logs/
+          if-no-files-found: ignore

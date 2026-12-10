@@ -1983,12 +1983,14 @@
           <option value="BITFIELD_RO">
           <option value="BITOP">
           <option value="BITPOS">
+          <option value="BITRANGEINTARRAY">
           <option value="BLMOVE">
           <option value="BLMOVEM">
           <option value="BLMPOP">
           <option value="BLPOP">
           <option value="BRPOP">
           <option value="BRPOPLPUSH">
+          <option value="BZMOVE">
           <option value="BZMPOP">
           <option value="BZPOPMAX">
           <option value="BZPOPMIN">
@@ -2124,6 +2126,7 @@
           <option value="RPUSH">
           <option value="RPUSHX">
           <option value="SADD">
+          <option value="SADDEX">
           <option value="SCAN">
           <option value="SCARD">
           <option value="SCRIPT">
@@ -2136,6 +2139,9 @@
           <option value="SETEX">
           <option value="SETNX">
           <option value="SETRANGE">
+          <option value="SEXPIRE">
+          <option value="SEXPIREAT">
+          <option value="SEXPIRETIME">
           <option value="SINTER">
           <option value="SINTERCARD">
           <option value="SINTERSTORE">
@@ -2146,13 +2152,19 @@
           <option value="SMOVE">
           <option value="SORT">
           <option value="SORT_RO">
+          <option value="SPERSIST">
+          <option value="SPEXPIRE">
+          <option value="SPEXPIREAT">
+          <option value="SPEXPIRETIME">
           <option value="SPOP">
+          <option value="SPTTL">
           <option value="SPUBLISH">
           <option value="SRANDMEMBER">
           <option value="SREM">
           <option value="SSCAN">
           <option value="SSUBSCRIBE">
           <option value="STRLEN">
+          <option value="STTL">
           <option value="SUBSCRIBE">
           <option value="SUBSTR">
           <option value="SUNION">
@@ -2212,6 +2224,8 @@
           <option value="ZINTERCARD">
           <option value="ZINTERSTORE">
           <option value="ZLEXCOUNT">
+          <option value="ZMOVE">
+          <option value="ZMOVEMEMBER">
           <option value="ZMPOP">
           <option value="ZMSCORE">
           <option value="ZPOPMAX">
@@ -2452,7 +2466,7 @@
           the common pooled connection. <strong>Required</strong> for commands that hold the
           connection open: <code>BLPOP</code>, <code>BRPOP</code>, <code>BLMOVE</code>,
           <code>BLMOVEM</code>, <code>BZPOPMIN</code>, <code>BZPOPMAX</code>,
-          <code>BLMPOP</code>, etc. Dedicated blocking connections are force-disconnected on
+          <code>BLMPOP</code>, <code>BZMOVE</code>, etc. Dedicated blocking connections are force-disconnected on
           shutdown so an indefinite block cannot delay redeploy.</dd>
   </dl>
 

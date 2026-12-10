@@ -54,17 +54,17 @@
     }
   ],
   "engines": {
-    "node": ">=22.9"
+    "node": ">=24"
   },
   "devDependencies": {
     "husky": "^9.1.7",
-    "lint-staged": "^17.3.0",
-    "node-red": "^5.0.4",
+    "lint-staged": "^17.7.0",
+    "node-red": "^5.0.10",
     "node-red-node-test-helper": "^0.3.6",
-    "playwright": "^1.62.1",
-    "prettier": "^3.9.6"
+    "playwright": "^1.65.2",
+    "prettier": "^3.10.2"
   },
   "dependencies": {
-    "ioredis": "^6.0.0"
+    "ioredis": "^6.1.1"
   }
 }

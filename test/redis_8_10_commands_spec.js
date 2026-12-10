@@ -17,6 +17,8 @@ const DATALIST_EXCLUSIONS = new Set([
   "BACKUP", // ACL categories @admin @dangerous on every subcommand but HELP; server-side
   // backup lifecycle (START/SEAL/ABORT/CLEANUP/STATUS/LIST) has no place beside application
   // commands. Still fully callable by typing BACKUP into the free-text command field.
+  "BLESS", // ACL @dangerous on SET and CLEAR; key-protection flags have no place beside
+  // application commands. Still callable by typing BLESS into the free-text command field.
   "DEBUG",
   "FAILOVER",
   "FLUSHALL",
@@ -69,7 +71,7 @@ const DATALIST_EXCLUSIONS = new Set([
 // This file is NOT in the topology-spec exclusion list in scripts/run-deployment-tests.js,
 // so the deployment runner only ever includes it in the standalone (single-noauth/single-auth)
 // stages — the Cluster and Sentinel topology stages run their own dedicated spec instead. For
-// local `npm run test:mocha` iteration against an older or module-less Redis, every family
+// local `npm run test:node -- <spec>` iteration against an older or module-less Redis, every family
 // (core commands and module-backed ones alike) still self-skips via a `COMMAND INFO`
 // capability check.
 
@@ -366,7 +368,7 @@ describe("Redis 8.10 data-type families (generic redis-command path)", () => {
 // Redis 8.10 bundled-module additions: FT.ALIASLIST, Malay/Tagalog stemming, the
 // FT.AGGREGATE COLLECT reducer, and the search-on-timeout `return-strict` policy. Each is
 // exercised through the generic redis-command path and self-skips when the bundled search
-// module is absent (older local Redis for `npm run test:mocha` iteration).
+// module is absent (older local Redis for `npm run test:node -- <spec>` iteration).
 describe("Redis 8.10 Search module additions (generic redis-command path)", () => {
   let searchSupported;
   const indexes = [

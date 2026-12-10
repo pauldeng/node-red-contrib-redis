@@ -17,6 +17,14 @@ module.exports = function (RED) {
     return Math.floor(half + Math.random() * half);
   }
 
+  // XREADGROUP replies are [[stream, [[id, fields]]]] pairs under legacy mapping but a
+  // stream-keyed Map/object under replyMapping "resp3". Normalize to the pair shape.
+  function toPairs(value) {
+    if (value instanceof Map) return Array.from(value.entries());
+    if (value && typeof value === "object" && !Array.isArray(value)) return Object.entries(value);
+    return value;
+  }
+
   // Interruptible backoff sleep. Stores a canceller on the node so the close
   // handler can wake a pending retry immediately on redeploy/shutdown.
   function blockingSleep(ms, node) {
@@ -646,12 +654,15 @@ module.exports = function (RED) {
             }
             attempt = 0;
             if (data) {
-              data.forEach(function (streamResult) {
+              toPairs(data).forEach(function (streamResult) {
                 const streamName = streamResult[0];
-                const messages = streamResult[1];
+                const messages = toPairs(streamResult[1]);
                 messages.forEach(function (message) {
                   const messageId = message[0];
-                  const keyValues = message[1];
+                  const body = message[1];
+                  // A deleted pending entry has a null body.
+                  const keyValues =
+                    body == null || Array.isArray(body) ? body : toPairs(body).flat();
                   let payload;
                   if (node.obj) {
                     payload = {};

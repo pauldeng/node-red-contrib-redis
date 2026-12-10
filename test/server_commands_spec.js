@@ -672,7 +672,7 @@ describe("Server commands", () => {
     result.should.be.an.Array();
   });
 
-  // Redis 8.10 adds a 7th element to each SLOWLOG GET entry: the original command's total
+  // Redis 8.10 adds a 7th element (8.12 adds an 8th, ignored here) to each SLOWLOG GET entry: the original command's total
   // argument count (distinct from the arguments array, which Redis itself may truncate for
   // very long commands). This is a server-native reply change -- pass it through unchanged,
   // add nothing to normalize or drop it.
@@ -700,12 +700,13 @@ describe("Server commands", () => {
         entries.length.should.equal(1);
         const entry = entries[0];
         entry.should.be.an.Array();
-        if (entry.length !== 7) {
+        if (entry.length < 7) {
           // Pre-8.10 Redis and Valkey both still report the 6-element SLOWLOG GET entry.
+          // Redis 8.12 appends an 8th element; only the first seven are asserted.
           t.skip();
           return;
         }
-        const [, , , args, , , totalArgCount] = entry;
+        const [, , , args, , , totalArgCount] = entry; // extra trailing fields are allowed
         args.length.should.equal(32);
         args[0].should.equal("MGET");
         args[args.length - 1].should.match(/more arguments/);

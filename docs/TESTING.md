@@ -29,11 +29,36 @@ Run all deployment tests:
 npm test
 ```
 
-Redis and Valkey are each tested at their current `:latest` release — there is no pinned
-minimum-supported-version matrix. The runner pulls each unique requested image once before
-starting deployments, then reuses that local image for the complete run. It verifies the
+Images are pinned as literal tags in every `compose.yml` (`redis:8.12.2`,
+`valkey/valkey:9.2.2`) so Dependabot can update them; there is no minimum-supported-version
+matrix. The runner derives the image list from `docker compose config --images` (no second list
+in the scripts), pulls each unique image once, and reuses it for the run. It verifies the
 expected engine and logs the resolved version from `INFO server` for every deployment, but does
 not fail on a specific version.
+
+Run only some deployments (CI runs one matrix job per deployment):
+
+```bash
+npm test -- single-noauth valkey-sentinel-auth
+```
+
+The runner keeps going after a failed deployment, saves `docker compose logs` of every failed
+deployment (including startup failures) to `test-results/deployment-logs/<name>.log` (ignored by
+git), prints a summary table (result, pass/fail counts, test and startup duration), and exits
+non-zero if any deployment failed. `TEST_COVERAGE=1 npm test` adds
+`--experimental-test-coverage --test-coverage-include=redis.js` and shows redis.js
+line/branch/function coverage in the summary.
+
+Readiness uses Docker healthchecks only, consumed through `docker compose up --wait
+--wait-timeout` — the runner has no sleep or poll loops. Standalone services run an
+(authenticated where applicable) `redis-cli`/`valkey-cli` PING; `single-unix` pings over the
+socket; each Sentinel's healthcheck requires a promotable replica (the rule the runner used to
+poll). Cluster deployments (`cluster-auth`, `valkey-cluster-auth`, the cluster part of
+`playwright-editor`) start the two primaries with `up --wait`, then run the one-shot
+`cluster-init` service (`CLUSTER MEET` + `ADDSLOTSRANGE`; its exit code is the result) and
+finally start the idle `cluster-ready` service, whose healthcheck verifies both nodes report
+`cluster_state:ok` with 16384 slots assigned. Both are in compose `profiles` so a plain `up`
+skips them.
 
 The runner executes these deployments sequentially:
 
@@ -68,11 +93,6 @@ Blocking and pub/sub tests wait for Redis-observable state (`CLIENT LIST` and `P
 NUMSUB`/`NUMPAT`) before producing their test data. The short 25 ms intervals in those helpers
 are bounded polling, while longer timers are failure timeouts. This keeps the suite event-driven
 without making completion depend on a machine-specific sleep duration.
-
-All default images can be overridden with the `REDIS_STANDALONE_IMAGE` / `REDIS_TOPOLOGY_IMAGE`
-(Redis deployments and Playwright) and `VALKEY_STANDALONE_IMAGE` / `VALKEY_TOPOLOGY_IMAGE`
-(Valkey deployments) environment variables, which each deployment's `compose.yml` reads with a
-`redis:latest` / `valkey/valkey:latest` fallback.
 
 Run the browser editor suite:
 

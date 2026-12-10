@@ -9,6 +9,7 @@ const {
   waitForSubscription: waitForRedisSubscription,
 } = require("./helpers/wait");
 const Redis = require("ioredis");
+const { on, once } = require("node:events");
 
 helper.init(require.resolve("node-red"));
 
@@ -728,6 +729,77 @@ describe("redis-in node", () => {
           );
         })
         .catch(done);
+    }
+  );
+
+  // The group reply is an array of [stream, entries] pairs under the default legacy mapping but a
+  // stream-keyed object under replyMapping "resp3". Both must deliver identical messages.
+  for (const mapping of ["legacy", "resp3"]) {
+    it(
+      `xreadgroup — delivers the same message with replyMapping ${mapping}`,
+      { timeout: 8000 },
+      async function () {
+        const STREAM = "testinxrg:map:" + mapping;
+        const GROUP = "grpmap";
+        const c = direct();
+        try {
+          await c.del(STREAM);
+          await c.xgroup("CREATE", STREAM, GROUP, "0", "MKSTREAM");
+          const flow = makeInFlow("xreadgroup", `${STREAM}:>`, true, {
+            timeout: 0,
+            groupname: GROUP,
+            consumername: "consumer-1",
+          });
+          if (mapping === "resp3") {
+            flow[0] = redisConfigNode("config1", "Local", { replyMapping: "resp3" });
+          }
+          await helper.load(redisNode, flow);
+          const inputs = on(helper.getNode("h"), "input", { signal: AbortSignal.timeout(5000) });
+          await c.xadd(STREAM, "*", "field1", "val1", "field2", "val2");
+          for await (const [msg] of inputs) {
+            msg.stream.should.equal(STREAM);
+            msg.messageId.should.be.a.String();
+            msg.payload.should.eql({ field1: "val1", field2: "val2" });
+            break;
+          }
+        } finally {
+          c.disconnect();
+        }
+      }
+    );
+  }
+
+  // A pending entry that XDEL removed comes back with a null body. With obj false, 3.0.0 sent
+  // payload null; the resp3 normalization must keep that.
+  it(
+    "xreadgroup — sends payload null for a deleted pending entry when obj is false",
+    { timeout: 8000 },
+    async function () {
+      const STREAM = "testinxrg:deleted";
+      const GROUP = "grpdel";
+      const c = direct();
+      try {
+        await c.del(STREAM);
+        await c.xgroup("CREATE", STREAM, GROUP, "0", "MKSTREAM");
+        const id = await c.xadd(STREAM, "*", "k", "v");
+        await c.xreadgroup("GROUP", GROUP, "consumer-1", "STREAMS", STREAM, ">");
+        await c.xdel(STREAM, id);
+        await helper.load(
+          redisNode,
+          makeInFlow("xreadgroup", `${STREAM}:0`, false, {
+            timeout: 0,
+            groupname: GROUP,
+            consumername: "consumer-1",
+          })
+        );
+        const [msg] = await once(helper.getNode("h"), "input", {
+          signal: AbortSignal.timeout(5000),
+        });
+        msg.messageId.should.equal(id);
+        (msg.payload === null).should.be.true();
+      } finally {
+        c.disconnect();
+      }
     }
   );
 

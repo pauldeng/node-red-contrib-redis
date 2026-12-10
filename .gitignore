@@ -33,3 +33,9 @@ node_modules
 
 # npm pack artifacts
 *.tgz
+
+# Local-only planning docs (as in node-red-contrib-aws)
+docs/PLAN.md
+docs/DESIGN.md
+docs/plan-reviews/
+.claude/worktrees/

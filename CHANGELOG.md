@@ -3,6 +3,55 @@
 All notable changes to this project are documented here. This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Breaking changes
+
+- **Node.js 24 or later is necessary.** `engines.node` is now `>=24`. Node.js 22 users stay
+  on 3.0.x.
+- **`redis-instance` raw-client `call()` replies change shape for some uppercase command
+  names.** With the default reply mapping (RESP3 with legacy mapping), ioredis 6.1 applies the
+  legacy reply transform to uppercase names of the stream-read, sorted-set pair, and `VSIM`
+  commands, for example `client.call("XREAD", ...)`, `call("XREADGROUP", ...)`,
+  `call("ZRANGE", ..., "WITHSCORES")`, and `call("HRANDFIELD", ..., "WITHVALUES")`. These
+  replies now have the same shape as the lowercase methods (`client.xread()`). Remove flow
+  code that converts the old shape. `protocol: 2` and `replyMapping: "resp3"` do not change.
+  `HGETALL` does not change.
+- **The database that an uppercase `SELECT` chooses stays after a reconnect.** This applies to
+  `SELECT` through `redis-command` (shared connection or Block mode) and to
+  `client.call("SELECT", n)` on the `redis-instance` client. 3.x went back to the configured
+  `db` after a reconnect. Set the database with the `db` option of the config node, or use a
+  second config node.
+
+### Added
+
+- The `redis-command` suggestion list includes the 14 commands that Redis 8.12 adds:
+  `BITRANGEINTARRAY`, `BZMOVE`, `SADDEX`, `SEXPIRE`, `SEXPIREAT`, `SEXPIRETIME`, `SPERSIST`,
+  `SPEXPIRE`, `SPEXPIREAT`, `SPEXPIRETIME`, `SPTTL`, `STTL`, `ZMOVE`, `ZMOVEMEMBER`.
+- The help text lists `BZMOVE` as a blocking command. Use Block mode with it.
+- `BLESS` is not in the list because its `SET` and `CLEAR` subcommands are dangerous.
+
+### Changes
+
+- `ioredis` is now 6.1.1.
+- **Integer precision.** Integer replies up to 2^53-1 (9007199254740991) are now exact.
+  ioredis 6.0 returned 9007199254740992 for this value. Larger values still round: `INCRBY`
+  from 9007199254740992 by 1 returns 9007199254740992. Set `stringNumbers: true` in the
+  connection options to get exact strings.
+- Redis 8.12 adds an eighth element to each `SLOWLOG GET` entry. `redis-command` returns the
+  server reply without a change.
+
+### Fixed
+
+- `redis-in` `xreadgroup` works with `replyMapping: "resp3"` in the connection options.
+  Before, the node did not read the object reply and sent no messages.
+
+### Known issues
+
+- ioredis 6.1.1 can select the wrong database after a reconnect in two cases: two invalid
+  `SELECT` commands sent in one pipeline, and a `SELECT` inside a discarded `MULTI`. Use the
+  `db` option instead of `SELECT`.
+
 ## [3.0.0] - 2026-08-09
 
 Major dependency and protocol upgrade: ioredis v6 with RESP3 as the default wire protocol,
