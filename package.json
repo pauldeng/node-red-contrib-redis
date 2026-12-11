@@ -1,6 +1,6 @@
 {
   "name": "@pauldeng/node-red-contrib-redis",
-  "version": "3.0.0",
+  "version": "4.0.0",
   "description": "Redis integration nodes for Node-RED with Cluster, Sentinel, streams, pub/sub, commands, Lua, and Redis Functions.",
   "main": "redis.js",
   "publishConfig": {

@@ -3,7 +3,7 @@
 This file documents all notable changes to this project. This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## [4.0.0] - 2026-12-11
 
 ### Breaking changes
 
@@ -158,6 +158,24 @@ This file documents all notable changes to this project. This project follows
 - The editor of `redis-in` rejects a negative or non-numeric Timeout for blocking pops, as the
   runtime does. An empty Timeout, `0` and a `${ENV}` reference stay valid. The Timeout field
   keeps a saved `${ENV}` reference.
+
+### Release profile
+
+The release profile check (`npm run profile`) gave these numbers on Redis 8.12.2 and
+Node.js 24. The check found no problem.
+
+- Package CPU share: 0.8 % to 1.7 % for each case.
+- Rate for each node, 10,000 messages (a flow with no Redis node: 135,135 messages each
+  second):
+  - `redis-command` `SET`: 28,090 messages each second.
+  - `redis-command` `GET`: 29,412 messages each second.
+  - `redis-out` `RPUSH`: 26,385 messages each second.
+  - `redis-in` `subscribe`: 61,728 messages each second.
+  - `redis-in` `xreadgroup`: 45,249 messages each second.
+- Heap growth after garbage collection: 3.5 MB to 3.8 MB for each case. The limit is 10 MB.
+- Large replies: 1.00 to 1.04 times the peak memory of ioredis alone.
+- 200 redeploys: the heap changed by -0.5 MB. The Redis client count and the listener counts
+  went back to their start values.
 
 ## [3.0.0] - 2026-08-09
 
