@@ -126,22 +126,19 @@ Check that `RED.library.create(...)` still uses:
 - explicit `get` / `set` handlers for `stored`
 - explicit `get` / `set` handlers for `block`
 
-## Node-RED Helper Lifecycle
+## Test Harness Lifecycle
 
-Tests use `node-red-node-test-helper`.
+Tests start one real Node-RED child per spec file (`test/helpers/node-red.js`).
 
 Common pattern:
 
-1. `helper.startServer(...)`
-2. `helper.load(redisNode, flow, callback)`
-3. `helper.getNode(id)`
-4. `node.receive(msg)`
-5. `helper.unload()`
-6. `helper.stopServer(...)`
+1. `startNodeRed()` in `before()`
+2. `nr.deploy(flows)`
+3. `nr.inject(id)` then `nr.waitFor("debug" | "status" | "error", predicate)`
+4. `nr.stop()` in `after()`
 
-If status or close-handler assertions are flaky, check whether the test-helper sandbox
-restores spies before flow shutdown. See `test/redis_status_spec.js` for the direct
-`n.status = ...` pattern used to observe close-time status clearing.
+If a wait times out, the error prints the last Node-RED log lines. `stop()` throws when the
+child needed SIGKILL or exited early.
 
 ## Agent Sandbox Issues
 

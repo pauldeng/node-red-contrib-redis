@@ -1,433 +1,266 @@
 "use strict";
 
-const helper = require("node-red-node-test-helper");
-const { describe, it, beforeEach, afterEach } = require("node:test");
+// AWS MemoryDB (a TLS cluster) on the real Node-RED harness. Opt-in: it needs a real MemoryDB
+// and runs only with REDIS_DEPLOYMENT=memorydb and MEMORYDB_ENABLED=1 (plus MEMORYDB_ENDPOINT,
+// MEMORYDB_PORT, MEMORYDB_USERNAME, MEMORYDB_PASSWORD). The routing classes come from
+// helpers/cluster-prone.js.
+const { describe, it, before, after } = require("node:test");
+const assert = require("node:assert/strict");
+const { on } = require("node:events");
 const Redis = require("ioredis");
-const redisNode = require("../redis.js");
-const { commandNode, expectError, helperNode, invoke, load } = require("./helpers/topology");
-const { waitForNodeProp } = require("./helpers/wait");
 const {
-  clusterProneFlow,
-  clusterProneKeys,
-  runClusterProneCrossSlotFailures,
-  runClusterProneSuccessCases,
+  authCases,
+  crossSlotCases,
+  routingClasses,
+  routingKeyList,
 } = require("./helpers/cluster-prone");
-
-helper.init(require.resolve("node-red"));
+const { startNodeRed } = require("./helpers/node-red");
+const { caseFlow, runBatch, runSequence, statusOf } = require("./helpers/topology");
 
 const describeMemoryDb =
   process.env.REDIS_DEPLOYMENT === "memorydb" && process.env.MEMORYDB_ENABLED === "1"
     ? describe
     : describe.skip;
 
-function memoryDbNodeOptions() {
-  return [
-    {
-      dnsLookupStrategy: "identity",
-      host: process.env.MEMORYDB_ENDPOINT,
-      port: Number(process.env.MEMORYDB_PORT || 6379),
-      username: process.env.MEMORYDB_USERNAME,
-      password: process.env.MEMORYDB_PASSWORD,
-    },
-  ];
-}
+const P = "test:t4:memorydb:";
+const T = { timeout: 90_000 };
+const ENV_NAME = "AWS_MEMORYDB_OPTIONS_JSON";
+const user = process.env.MEMORYDB_USERNAME;
 
-function memoryDbConfigNode() {
-  return {
-    id: "config1",
-    type: "redis-config",
-    name: "AWS MemoryDB",
-    options: JSON.stringify(memoryDbNodeOptions()),
-    optionsType: "json",
-    cluster: true,
-  };
-}
+const nodeOptions = () => [
+  {
+    dnsLookupStrategy: "identity",
+    host: process.env.MEMORYDB_ENDPOINT,
+    port: Number(process.env.MEMORYDB_PORT || 6379),
+    username: user,
+    password: process.env.MEMORYDB_PASSWORD,
+  },
+];
 
-function memoryDbEnvConfigNode(envName) {
-  return {
-    id: "config1",
-    type: "redis-config",
-    name: "AWS MemoryDB (env)",
-    options: envName,
-    optionsType: "env",
-    cluster: true,
-  };
-}
+const config = (fields) => ({
+  id: "config1",
+  type: "redis-config",
+  name: "AWS MemoryDB",
+  options: JSON.stringify(nodeOptions()),
+  optionsType: "json",
+  cluster: true,
+  ...fields,
+});
 
-function directMemoryDb() {
-  return new Redis.Cluster(memoryDbNodeOptions(), {
+const directMemoryDb = () =>
+  new Redis.Cluster(nodeOptions(), {
     dnsLookup: (address, callback) => callback(null, address),
     redisOptions: {
       tls: {},
-      username: process.env.MEMORYDB_USERNAME,
+      username: user,
       password: process.env.MEMORYDB_PASSWORD,
       connectTimeout: 3000,
       maxRetriesPerRequest: 1,
+      commandTimeout: 10_000, // a reply that never comes fails the command
     },
+    enableOfflineQueue: false, // a command while disconnected fails at once, never queues
     slotsRefreshTimeout: 5000,
   });
-}
 
-async function cleanupMemoryDbKeys() {
-  const client = directMemoryDb();
-  const keys = [
-    "test:memorydb:{basic}:one",
-    "test:memorydb:{basic}:two",
-    "test:memorydb:{lua}:counter",
-    "test:memorydb:{lua}:ro",
-    "test:memorydb:{lua}:fn",
-    "test:memorydb:{lua}:blk",
-    "test:memorydb:{lua}:blkfn",
-  ].concat(clusterProneKeys("test:memorydb"));
-  try {
-    await Promise.all(keys.map((key) => client.del(key).catch(() => null)));
-  } finally {
-    client.disconnect();
-  }
-}
-
-function commandFlow(defs) {
-  const flow = [memoryDbConfigNode()];
-  defs.forEach((def) => {
-    flow.push(commandNode(def.id, def.command));
-    flow.push(helperNode(def.id));
-  });
-  return flow;
-}
-
-async function loadScriptOnMemoryDb(script) {
-  const client = directMemoryDb();
-  try {
-    await client.ping();
-    const shas = await Promise.all(
-      client.nodes("master").map((node) => node.script("load", script))
-    );
-    return shas[0];
-  } finally {
-    client.disconnect();
-  }
-}
-
-async function memoryDbSupportsFunctions() {
-  const client = directMemoryDb();
-  try {
-    await client.function("list");
-    return true;
-  } catch (err) {
-    return false;
-  } finally {
-    client.disconnect();
-  }
-}
-
-async function runDirectMemoryDbTransaction() {
-  const client = directMemoryDb();
-  const txA = "test:memorydb:{prone}:tx-a";
-  const txB = "test:memorydb:{prone}:tx-b";
-  try {
-    await client.watch(txA, txB);
-    const res = await client.multi().set(txA, "direct-tx").get(txA).exec();
-    res.should.be.an.Array();
-    res[0][1].should.equal("OK");
-    res[1][1].should.equal("direct-tx");
-  } finally {
-    client.disconnect();
-  }
-}
+const luaNode = (fields) => ({ type: "redis-lua-script", block: false, keyval: 1, ...fields });
+const lib = (name, fn) =>
+  `#!lua name=${name}\nredis.register_function('${fn}', function(keys, args) redis.call('SET', keys[1], args[1]); return redis.call('GET', keys[1]) end)`;
 
 describeMemoryDb("AWS MemoryDB deployment", () => {
-  beforeEach(function (t, done) {
-    helper.startServer(done);
-  });
+  let nr;
+  let client;
+  let originalEnv;
 
-  afterEach(function (t, done) {
-    helper
-      .unload()
-      .then(cleanupMemoryDbKeys)
-      .then(() => helper.stopServer(done))
-      .catch(done);
-  });
-
-  it("runs authenticated cluster command smoke coverage", { timeout: 45000 }, async function () {
-    await load(
-      helper,
-      redisNode,
-      commandFlow([
-        { id: "ping", command: "PING" },
-        { id: "acl", command: "ACL" },
-        { id: "set", command: "SET" },
-        { id: "get", command: "GET" },
-        { id: "del", command: "DEL" },
-        { id: "mset", command: "MSET" },
-        { id: "mget", command: "MGET" },
-        { id: "crossslot", command: "MSET" },
-      ])
-    );
-
-    (await invoke(helper, "ping")).should.equal("PONG");
-    (await invoke(helper, "acl", { payload: ["WHOAMI"] })).should.equal(
-      process.env.MEMORYDB_USERNAME
-    );
-    (
-      await invoke(helper, "set", {
-        topic: "test:memorydb:{basic}:one",
-        payload: "value",
-      })
-    ).should.equal("OK");
-    (
-      await invoke(helper, "get", {
-        topic: "test:memorydb:{basic}:one",
-      })
-    ).should.equal("value");
-    (
-      await invoke(helper, "mset", {
-        payload: ["test:memorydb:{basic}:one", "1", "test:memorydb:{basic}:two", "2"],
-      })
-    ).should.equal("OK");
-    (
-      await invoke(helper, "mget", {
-        payload: ["test:memorydb:{basic}:one", "test:memorydb:{basic}:two"],
-      })
-    ).should.eql(["1", "2"]);
-
-    const err = await expectError(helper, "crossslot", {
-      payload: ["test:memorydb:{slot-a}:one", "1", "test:memorydb:{slot-b}:two", "2"],
-    });
-    err.message.should.match(/CROSSSLOT|same slot/i);
-
-    (
-      await invoke(helper, "del", {
-        payload: ["test:memorydb:{basic}:one", "test:memorydb:{basic}:two"],
-      })
-    ).should.be.a.Number();
-  });
-
-  it("runs read-only EVAL and (when supported) FCALL", { timeout: 45000 }, async function () {
-    const supportsFunctions = await memoryDbSupportsFunctions();
-
-    const flow = [
-      memoryDbConfigNode(),
-      {
-        id: "ro-node",
-        type: "redis-lua-script",
-        server: "config1",
-        name: "memorydb-ro",
-        mode: "script",
-        readonly: true,
-        stored: false,
-        keyval: 1,
-        func: "return redis.call('GET', KEYS[1])",
-        block: false,
-        wires: [["ro-helper"]],
-      },
-      helperNode("ro"),
+  const cleanup = async () => {
+    const keys = [
+      ...routingKeyList(P),
+      `${P}{basic}:one`,
+      ...["counter", "ro", "fn", "blk", "blkfn"].map((n) => `${P}{lua}:${n}`),
     ];
-    // The read-only EVAL coverage always runs; only the FCALL portion is
-    // gated on engine support for Redis Functions.
-    if (supportsFunctions) {
-      flow.push({
-        id: "fn-node",
-        type: "redis-lua-script",
-        server: "config1",
-        name: "memorydb-fn",
-        mode: "function",
-        readonly: false,
-        keyval: 1,
-        func: "#!lua name=memorydblib\nredis.register_function('memorydbfn', function(keys, args) redis.call('SET', keys[1], args[1]); return redis.call('GET', keys[1]) end)",
-        fname: "memorydbfn",
-        block: false,
-        wires: [["fn-helper"]],
-      });
-      flow.push(helperNode("fn"));
+    for (const key of keys) {
+      await client.del(key);
     }
+  };
 
-    await load(helper, redisNode, flow);
-
-    const client = directMemoryDb();
+  before(async () => {
+    // the options of the env-typed config node are read from the Node-RED child's environment
+    originalEnv = process.env[ENV_NAME];
+    process.env[ENV_NAME] = JSON.stringify(nodeOptions());
     try {
-      await client.set("test:memorydb:{lua}:ro", "ro-value");
-    } finally {
-      client.disconnect();
+      nr = await startNodeRed({ timeoutMs: 60_000 });
+    } catch (err) {
+      restoreEnv();
+      throw err;
     }
-    (await invoke(helper, "ro", { payload: ["test:memorydb:{lua}:ro"] })).should.equal("ro-value");
+    try {
+      client = directMemoryDb();
+      // ioredis queues commands while cluster discovery retries, so wait for "ready" under a
+      // deadline instead of a PING that can wait forever.
+      for await (const _ of on(client, "ready", { signal: AbortSignal.timeout(30_000) })) {
+        break;
+      }
+      await client.ping();
+    } catch (err) {
+      client?.disconnect();
+      client = undefined; // after() must not clean up through a client that never connected
+      restoreEnv();
+      await nr.stop();
+      throw err;
+    }
+  });
 
-    if (supportsFunctions) {
-      const fnNode = helper.getNode("fn-node");
-      await waitForNodeProp(fnNode, "libname");
-      (
-        await invoke(helper, "fn", { payload: ["test:memorydb:{lua}:fn", "fn-value"] })
-      ).should.equal("fn-value");
+  function restoreEnv() {
+    if (originalEnv === undefined) {
+      delete process.env[ENV_NAME];
+    } else {
+      process.env[ENV_NAME] = originalEnv;
+    }
+  }
+
+  after(async () => {
+    try {
+      if (client) {
+        await cleanup();
+      }
+    } finally {
+      client?.disconnect();
+      restoreEnv();
+      await nr.stop();
     }
   });
 
   it(
-    "runs block-mode (dedicated connection) Script and (when supported) Function",
-    { timeout: 45000 },
-    async function () {
-      // Execution-level coverage only: the server-side dedicated-connection proof
-      // (CLIENT LIST counting by connectionName) lives in scripting_commands_spec
-      // and the sentinel spec — the cluster-style config path cannot carry an
-      // ioredis connectionName, and counting clients on shared AWS infrastructure
-      // would be unreliable anyway.
-      const supportsFunctions = await memoryDbSupportsFunctions();
-      const flow = [
-        memoryDbConfigNode(),
+    "runs authenticated cluster command smoke and routing classes, and rejects cross-slot",
+    T,
+    async () => {
+      // EVALSHA needs the script on every primary
+      let scriptSha;
+      for (const node of client.nodes("master")) {
+        scriptSha = await node.script(
+          "load",
+          "redis.call('SET', KEYS[1], ARGV[1]); redis.call('SET', KEYS[2], ARGV[1]); return {redis.call('GET', KEYS[1]), redis.call('GET', KEYS[2])}"
+        );
+      }
+      const classes = routingClasses(P, { scriptSha }); // no node transactions on a cluster
+      await nr.deploy(
+        caseFlow(config(), [
+          ...authCases(user),
+          ...Object.values(classes).flat(),
+          ...crossSlotCases(P),
+        ])
+      );
+      await runBatch(nr, authCases(user));
+      for (const cases of Object.values(classes)) {
+        await runSequence(nr, cases);
+      }
+      await runSequence(nr, crossSlotCases(P));
+    }
+  );
+
+  it(
+    "runs read-only EVAL, same-slot Lua and block mode, and FCALL when supported",
+    T,
+    async (t) => {
+      let supportsFunctions = true;
+      try {
+        await client.function("list");
+      } catch (err) {
+        // Only a confirmed "unknown command" means the engine has no Redis Functions. An ACL,
+        // transport or any other failure must fail the test, not hide the FCALL rows.
+        if (!/unknown command/i.test(err.message)) {
+          throw err;
+        }
+        supportsFunctions = false;
+        t.diagnostic(`SKIPPED rows fn and blk-fn (FCALL): FUNCTION LIST failed: ${err.message}`);
+      }
+      const k = (name) => `${P}{lua}:${name}`;
+      await client.del(k("counter")); // an interrupted run can leave it set
+      const cases = [
         {
-          id: "blk-script-node",
-          type: "redis-lua-script",
-          server: "config1",
-          name: "memorydb-block-script",
-          mode: "script",
-          readonly: false,
-          stored: false,
-          keyval: 1,
-          func: "redis.call('SET', KEYS[1], ARGV[1]); return redis.call('GET', KEYS[1])",
-          block: true,
-          wires: [["blk-script-helper"]],
+          id: "lua",
+          node: luaNode({ stored: false, func: "return redis.call('INCRBY', KEYS[1], ARGV[1])" }),
+          payload: [k("counter"), "3"],
+          check: "assert.equal(msg.payload, 3);",
         },
-        helperNode("blk-script"),
+        {
+          id: "ro",
+          node: luaNode({
+            mode: "script",
+            readonly: true,
+            stored: false,
+            func: "return redis.call('GET', KEYS[1])",
+          }),
+          payload: [k("ro")],
+          check: `assert.equal(msg.payload, "ro-value");`,
+        },
+        {
+          id: "blk-script",
+          node: luaNode({
+            mode: "script",
+            readonly: false,
+            stored: false,
+            block: true,
+            func: "redis.call('SET', KEYS[1], ARGV[1]); return redis.call('GET', KEYS[1])",
+          }),
+          payload: [k("blk"), "s-value"],
+          check: `assert.equal(msg.payload, "s-value");`,
+        },
       ];
       if (supportsFunctions) {
-        flow.push({
-          id: "blk-fn-node",
-          type: "redis-lua-script",
-          server: "config1",
-          name: "memorydb-block-fn",
-          mode: "function",
-          readonly: false,
-          keyval: 1,
-          func: "#!lua name=blockmemorydblib\nredis.register_function('blockmemorydbfn', function(keys, args) redis.call('SET', keys[1], args[1]); return redis.call('GET', keys[1]) end)",
-          fname: "blockmemorydbfn",
-          block: true,
-          wires: [["blk-fn-helper"]],
-        });
-        flow.push(helperNode("blk-fn"));
+        cases.push(
+          {
+            id: "fn",
+            node: luaNode({
+              mode: "function",
+              readonly: false,
+              func: lib("t4memorydblib", "t4memorydbfn"),
+              fname: "t4memorydbfn",
+            }),
+            payload: [k("fn"), "fn-value"],
+            check: `assert.equal(msg.payload, "fn-value");`,
+          },
+          {
+            id: "blk-fn",
+            node: luaNode({
+              mode: "function",
+              readonly: false,
+              block: true,
+              func: lib("t4blockmemorydblib", "t4blockmemorydbfn"),
+              fname: "t4blockmemorydbfn",
+            }),
+            payload: [k("blkfn"), "f-value"],
+            check: `assert.equal(msg.payload, "f-value");`,
+          }
+        );
       }
-
-      await load(helper, redisNode, flow);
-
-      (
-        await invoke(helper, "blk-script", { payload: ["test:memorydb:{lua}:blk", "s-value"] })
-      ).should.equal("s-value");
-
+      await client.set(k("ro"), "ro-value");
+      await nr.deploy(caseFlow(config(), cases));
       if (supportsFunctions) {
-        const fnNode = helper.getNode("blk-fn-node");
-        await waitForNodeProp(fnNode, "libname");
-        (
-          await invoke(helper, "blk-fn", { payload: ["test:memorydb:{lua}:blkfn", "f-value"] })
-        ).should.equal("f-value");
+        await statusOf(nr, "fn", "library loaded");
+        await statusOf(nr, "blk-fn", "library loaded");
       }
+      await runSequence(nr, cases);
     }
   );
 
   it(
     "authenticates with env-var optionsType (cluster options JSON read from an env var)",
-    { timeout: 45000 },
-    async function () {
-      const ENV_NAME = "AWS_MEMORYDB_OPTIONS_JSON";
-      const original = process.env[ENV_NAME];
-      process.env[ENV_NAME] = JSON.stringify(memoryDbNodeOptions());
-      try {
-        await load(helper, redisNode, [
-          memoryDbEnvConfigNode(ENV_NAME),
-          commandNode("ping-env", "PING"),
-          helperNode("ping-env"),
-          commandNode("acl-env", "ACL"),
-          helperNode("acl-env"),
-          commandNode("set-env", "SET"),
-          helperNode("set-env"),
-          commandNode("get-env", "GET"),
-          helperNode("get-env"),
-          commandNode("del-env", "DEL"),
-          helperNode("del-env"),
-        ]);
-
-        (await invoke(helper, "ping-env")).should.equal("PONG");
-        (await invoke(helper, "acl-env", { payload: ["WHOAMI"] })).should.equal(
-          process.env.MEMORYDB_USERNAME
-        );
-        (
-          await invoke(helper, "set-env", {
-            topic: "test:memorydb:{basic}:one",
-            payload: "env-value",
-          })
-        ).should.equal("OK");
-        (
-          await invoke(helper, "get-env", {
-            topic: "test:memorydb:{basic}:one",
-          })
-        ).should.equal("env-value");
-        (
-          await invoke(helper, "del-env", {
-            payload: ["test:memorydb:{basic}:one"],
-          })
-        ).should.be.a.Number();
-      } finally {
-        if (original === undefined) {
-          delete process.env[ENV_NAME];
-        } else {
-          process.env[ENV_NAME] = original;
-        }
-      }
-    }
-  );
-
-  it("runs same-slot cluster Lua through redis-lua-script", { timeout: 45000 }, async function () {
-    const flow = [
-      memoryDbConfigNode(),
-      {
-        id: "lua-node",
-        type: "redis-lua-script",
-        server: "config1",
-        name: "memorydb-lua",
-        keyval: 1,
-        func: "return redis.call('INCRBY', KEYS[1], ARGV[1])",
-        stored: false,
-        block: false,
-        wires: [["lua-helper"]],
-      },
-      helperNode("lua"),
-    ];
-    await load(helper, redisNode, flow);
-
-    (
-      await invoke(helper, "lua", {
-        payload: ["test:memorydb:{lua}:counter", "3"],
-      })
-    ).should.equal(3);
-  });
-
-  it(
-    "runs Redis 7.2 cluster-prone commands with same-slot keys",
-    { timeout: 45000 },
-    async function () {
-      const script =
-        "redis.call('SET', KEYS[1], ARGV[1]); redis.call('SET', KEYS[2], ARGV[1]); return {redis.call('GET', KEYS[1]), redis.call('GET', KEYS[2])}";
-      const scriptSha = await loadScriptOnMemoryDb(script);
-      await load(helper, redisNode, clusterProneFlow(memoryDbConfigNode()));
-
-      await runClusterProneSuccessCases(helper, {
-        prefix: "test:memorydb",
-        scriptSha,
-        nodeTransaction: false,
-        selectSupported: false,
-      });
-      await runDirectMemoryDbTransaction();
-    }
-  );
-
-  it(
-    "rejects Redis 7.2 cluster-prone commands with cross-slot keys",
-    { timeout: 45000 },
-    async function () {
-      const script = "return {KEYS[1], KEYS[2]}";
-      const scriptSha = await loadScriptOnMemoryDb(script);
-      await load(helper, redisNode, clusterProneFlow(memoryDbConfigNode()));
-
-      await runClusterProneCrossSlotFailures(helper, {
-        prefix: "test:memorydb",
-        scriptSha,
-      });
+    T,
+    async () => {
+      const key = `${P}{basic}:one`;
+      const cases = [
+        ...authCases(user),
+        {
+          id: "set",
+          command: "SET",
+          topic: key,
+          payload: "env-value",
+          check: `assert.equal(msg.payload, "OK");`,
+        },
+        { id: "get", command: "GET", topic: key, check: `assert.equal(msg.payload, "env-value");` },
+      ];
+      await nr.deploy(caseFlow(config({ options: ENV_NAME, optionsType: "env" }), cases));
+      await runSequence(nr, cases);
     }
   );
 });

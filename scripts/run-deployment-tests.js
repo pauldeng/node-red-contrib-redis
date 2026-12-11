@@ -38,17 +38,19 @@ async function standaloneSpecs() {
     .map((name) => `test/${name}`);
 }
 
-// Essential specs for GitHub CI (docs/PLAN.md 9.5). The T4 migration refines this list.
+// Essential specs for GitHub CI (docs/PLAN.md 9.5). The two command matrix specs,
+// redis_status_slow_spec.js, valkey-auth, the Valkey cluster/Sentinel deployments, single-unix
+// and MemoryDB run locally only.
 const CI_SPECS = [
   "redis_connections_spec.js",
-  "harness_pilot_spec.js",
   "redis_status_spec.js",
   "redis_in_spec.js",
   "redis_out_spec.js",
   "redis_command_spec.js",
-  "scripting_commands_spec.js",
+  "redis_lua_spec.js",
   "redis_instance_spec.js",
   "ioredis_v6_characterization_spec.js",
+  "redis_command_datalist_spec.js",
 ];
 // Deployment name -> CI spec list. Deployments not listed here run locally only.
 const CI_TIER = {

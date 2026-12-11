@@ -3,9 +3,10 @@
 // lib/connections.js against a real Redis: one set of client listeners for all nodes that
 // share a connection (the status fan-out).
 const assert = require("node:assert");
-const { on } = require("node:events");
+const { EventEmitter, on } = require("node:events");
+const { promisify } = require("node:util");
 const { afterEach, beforeEach, describe, it } = require("node:test");
-const { createConnections } = require("../lib/connections");
+const { buildClusterClient, createConnections } = require("../lib/connections");
 const { redisOptions } = require("./helpers/deployment");
 
 const EVENTS = ["ready", "error", "close", "reconnecting", "end"];
@@ -84,6 +85,22 @@ describe("connection status fan-out", () => {
     assert.ok(client.listenerCount("error") > 0, "the registry error listener stays");
   });
 
+  it("gives a node that joins a client its current state at once", () => {
+    // A client that is not ready: the joining node gets the state without an event.
+    const rows = [
+      ["reconnecting", "reconnecting", "yellow"],
+      ["end", "disconnected", "red"],
+      ["connecting", "connecting", "yellow"],
+    ];
+    for (const [state, text, fill] of rows) {
+      const fake = Object.assign(new EventEmitter(), { status: state });
+      const node = fakeNode("j-" + state);
+      const cleanup = conns.attachStatusListeners(node, fake);
+      assert.deepStrictEqual(node.statuses, [{ fill, shape: "ring", text }], state);
+      cleanup();
+    }
+  });
+
   it("gives a node that joins a ready client its status and onReady at once", async () => {
     const first = fakeNode("a");
     const cleanupA = conns.attachStatusListeners(first, client);
@@ -158,5 +175,40 @@ describe("connection status fan-out", () => {
     assert.strictEqual(calls, 1, "the new registration gets onReady once (at join)");
     cleanupA();
     cleanupB();
+  });
+});
+
+describe("buildClusterClient identity DNS (the AWS MemoryDB preset)", () => {
+  const HOST = "clustercfg.example.local";
+  const build = (nodes) => buildClusterClient(nodes, { lazyConnect: true });
+
+  it("keeps the hostname, drops the strategy from startup nodes and enables TLS", async () => {
+    const client = build([{ host: HOST, port: 6379, dnsLookupStrategy: "identity" }]);
+    try {
+      const lookup = promisify(client.options.dnsLookup);
+      assert.strictEqual(await lookup(HOST), HOST);
+      assert.deepStrictEqual(client.startupNodes, [{ host: HOST, port: 6379 }]);
+      assert.deepStrictEqual(client.options.redisOptions.tls, {});
+    } finally {
+      client.disconnect();
+    }
+  });
+
+  it("keeps a tls setting a startup node gives", () => {
+    const client = build([{ host: HOST, port: 6379, dnsLookupStrategy: "identity", tls: false }]);
+    try {
+      assert.strictEqual(client.options.redisOptions.tls, false);
+    } finally {
+      client.disconnect();
+    }
+  });
+
+  it("does nothing special without the identity strategy", () => {
+    const client = build([{ host: HOST, port: 6379 }]);
+    try {
+      assert.ok(!client.options.redisOptions?.tls);
+    } finally {
+      client.disconnect();
+    }
   });
 });

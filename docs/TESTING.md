@@ -1,8 +1,9 @@
 # Testing
 
-This repository uses Node's built-in test runner (`node:test`) with
-`node-red-node-test-helper` for runtime coverage and Playwright for real Node-RED editor
-coverage. `npm test` manages Redis and Valkey deployments with Docker so the suite can
+This repository uses Node's built-in test runner (`node:test`) with a real Node-RED child
+process (`test/helpers/node-red.js`, one per spec file) for runtime coverage and Playwright for
+real Node-RED editor coverage. The Playwright helper starts its Node-RED through the same
+harness. `npm test` manages Redis and Valkey deployments with Docker so the suite can
 verify unauthenticated standalone, authenticated standalone, Cluster, Sentinel, a
 Unix-socket-only deployment, and optional AWS MemoryDB behavior, against both engines.
 
@@ -38,8 +39,10 @@ parse is a violation. The comment must be on the same or the previous line.
 Shell scripts, workflow files (`.github/workflows`) and Compose files get a line check for
 `sleep` (A2 only). The exemption there is `# async-style: <reason>`.
 
-CI runs the check on `redis.js`, `redis.html`, `resources`, `lib`, `scripts`, `.github`, `test/deployments` and the new
-harness files. Test the check itself with `node --test scripts/check-async-style.test.js`.
+CI runs `npm run check:async-style` with no arguments: the default scan covers `redis.js`,
+`redis.html`, `lib`, `resources`, `scripts`, `test` (all specs, helpers and Playwright files),
+`test/deployments` and `.github`. Test the check itself with
+`node --test scripts/check-async-style.test.js`.
 
 ## Test tiers
 
@@ -49,13 +52,13 @@ harness files. Test the check itself with `node --test scripts/check-async-style
 deployments, and each one runs an explicit list of spec files kept in
 `scripts/run-deployment-tests.js`:
 
-| Deployment      | CI specs                                                       |
-| --------------- | -------------------------------------------------------------- |
-| `single-noauth` | `CI_SPECS` (connections, pilot, status, in, out, command, ...) |
-| `valkey-noauth` | `CI_SPECS`                                                     |
-| `single-auth`   | `redis_credentials_spec.js`, `redis_connections_spec.js`       |
-| `cluster-auth`  | `redis_cluster_deployment_spec.js`                             |
-| `sentinel-auth` | `redis_sentinel_deployment_spec.js`                            |
+| Deployment      | CI specs                                                                                                      |
+| --------------- | ------------------------------------------------------------------------------------------------------------- |
+| `single-noauth` | `CI_SPECS` (connections, status, in, out, command, lua, instance, ioredis characterization, command datalist) |
+| `valkey-noauth` | `CI_SPECS`                                                                                                    |
+| `single-auth`   | `redis_credentials_spec.js`, `redis_connections_spec.js`                                                      |
+| `cluster-auth`  | `redis_cluster_deployment_spec.js`                                                                            |
+| `sentinel-auth` | `redis_sentinel_deployment_spec.js`                                                                           |
 
 The stalled-peer deadline and stalled-QUIT proxy cases live in `test/redis_status_slow_spec.js`.
 It runs in `npm test` and is not in `CI_SPECS`.
@@ -63,6 +66,45 @@ It runs in `npm test` and is not in `CI_SPECS`.
 `valkey-cluster-auth`, `valkey-sentinel-auth`, `valkey-auth`, `single-unix` and `memorydb`
 run locally only. The tier run fails if a listed spec file does not exist. Selection is by this
 list, not by skips inside tests. Run one deployment with `npm run test:ci -- single-noauth`.
+
+## Runtime coverage gate and measured record (T4, PLAN 6.5 and 6.6)
+
+Each CI deployment job runs with `TEST_COVERAGE=1` and uploads its raw V8 data
+(`test-results/coverage/<deployment>/raw`, artifact `coverage-raw-<deployment>`).
+The `coverage` job needs the whole matrix (a failed job fails it), downloads all raw folders into
+one directory and runs `c8 report` and `c8 check-coverage` for `redis.js` and `lib/**`. The
+thresholds in `.github/workflows/ci.yml` are one point below the measured combined CI value:
+lines 93, branches 87, functions 94.
+
+| Set (redis.js + lib/, merged)                                   | Lines | Branches | Functions |
+| --------------------------------------------------------------- | ----- | -------- | --------- |
+| CI tier (5 deployments)                                         | 94.06 | 88.39    | 95        |
+| All local deployments (`TEST_COVERAGE=1 npm test`, no MemoryDB) | 96.08 | 89.71    | 96.66     |
+| Before T4, standalone only                                      | 95.13 | 86.81    | 95        |
+
+Uncovered runtime lines (all local deployments merged, 2026-12-11), each accepted for the
+reason given. Line numbers drift; the code is named so the entry can be found again.
+
+| Where                                                                                                                          | Why it is not covered                                                                                                            |
+| ------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| `redis.js` 149-150, 167-174, 179: `redis-in` subscribe error after close, terminal connect failure                             | Race windows (an error after close; a client that ends during connect) a flow cannot time reliably                               |
+| `redis.js` 545-546: Lua library load with no cluster master                                                                    | A live cluster always has masters; ioredis fails earlier when none is known                                                      |
+| `redis.js` 582-583, 594: shared Lua library load failure                                                                       | The load error path for a second waiting node; the single-node failure path is covered                                           |
+| `redis.js` 659-661: `redis-lua-script` input after close                                                                       | Node-RED stops delivering input to a closed node                                                                                 |
+| `redis.js` 753-761, 772-773: context store given as a module object                                                            | The harness passes settings as JSON, so a store can only be named by string                                                      |
+| `redis.js` 830-831: `redis-instance` context write that throws                                                                 | No real store throws on `set` with a valid key                                                                                   |
+| `lib/args.js` 25-28, 56, 65-66, 99-100: empty env name, non-object secrets, bad stored JSON                                    | Defensive input guards; the editor never sends these shapes                                                                      |
+| `lib/connections.js` 59-62: cluster client from a non-array options value                                                      | Cluster options from the editor are always an array or a cluster flag with an options object                                     |
+| `lib/connections.js` 129-130: non-abort error in the QUIT wait                                                                 | `once()` with only an abort signal rejects with AbortError alone                                                                 |
+| `lib/diagnostics.js` 132-133, 192-193, 226-227, 237-242: ROLE error rethrow, log without node, late respond after the deadline | Race windows after the route deadline and a ROLE failure other than NOPERM; the deadline path itself is covered by the slow spec |
+
+Test time per deployment (2026-12-11). Local `npm test`: single-noauth, single-auth,
+valkey-noauth and valkey-auth about 31-32 s each, sentinel-auth and valkey-sentinel-auth 15 s,
+cluster-auth and valkey-cluster-auth 3-4 s, single-unix 1.6 s; 209 s in total with Docker
+startup (before T4: about 40 s for each standalone deployment). CI tier (`npm run test:ci`):
+single-noauth and valkey-noauth about 18 s, sentinel-auth 15 s, cluster-auth 3.5 s, single-auth
+2.5 s; 83 s in total with Docker startup. Run `TEST_COVERAGE=1 npm test` again after a test or runtime change and
+update the thresholds only when the CI value moves.
 
 ## Main command
 
@@ -73,7 +115,7 @@ npm test
 ```
 
 Images are pinned as literal tags in every `compose.yml` (`redis:8.12.2`,
-`valkey/valkey:9.2.2`) so Dependabot can update them; there is no minimum-supported-version
+`valkey/valkey:9.2.2`); the maintainer updates them by hand (no scheduled job). There is no minimum-supported-version
 matrix. The runner derives the image list from `docker compose config --images` (no second list
 in the scripts), pulls each unique image once, and reuses it for the run. It verifies the
 expected engine and logs the resolved version from `INFO server` for every deployment, but does
@@ -134,10 +176,17 @@ The runner executes these deployments sequentially:
   a shared bind mount) documented in the `redis-config` help text's "Unix socket setup" entry.
 - `memorydb`: optional AWS MemoryDB topology specs when `MEMORYDB_ENABLED=1`.
 
-Blocking and pub/sub tests wait for Redis-observable state (`CLIENT LIST` and `PUBSUB
-NUMSUB`/`NUMPAT`) before producing their test data. The short 25 ms intervals in those helpers
-are bounded polling, while longer timers are failure timeouts. This keeps the suite event-driven
-without making completion depend on a machine-specific sleep duration.
+Tests wait for events with deadlines (`/comms` status and debug records, MONITOR records,
+Redis replies); there are no sleeps or poll loops. Blocking reads find their data already pushed
+when they start.
+
+The topology specs (`redis_cluster_deployment_spec.js`, `redis_sentinel_deployment_spec.js`,
+`redis_unix_socket_deployment_spec.js`, `memorydb_deployment_spec.js`) deploy many
+inject -> node -> check -> debug chains at once through `test/helpers/topology.js`.
+`test/helpers/cluster-prone.js` holds one case per routing class (single key, multi-key in one
+slot, multi-key across slots, streams, blocking commands, transactions, Lua). The Sentinel
+failover case waits for the `+switch-master` event. `ioredis_v6_characterization_spec.js` checks
+reply shapes through `redis-command` and pins ioredis behavior with direct clients.
 
 Run the browser editor suite:
 
@@ -168,9 +217,11 @@ npm run test:node:all
 `test:node:all` passes `--test-concurrency=1` so spec files run one at a time — they share
 one live Redis/Valkey server and mutate global server state (`CONFIG SET`, ACL users,
 `SLOWLOG`), which races under `node:test`'s default concurrent-file execution. The raw full
-glob includes topology specs outside their matching deployment, so those report as skipped
-(gated by `REDIS_DEPLOYMENT`) rather than pending. `npm test` excludes those topology specs
-from standalone runs and executes them only in their own deployment stage.
+glob includes the topology specs. The Cluster, Sentinel and MemoryDB specs skip themselves
+outside their matching `REDIS_DEPLOYMENT` (reported as skipped); the Unix socket spec skips
+unless `REDIS_DEPLOYMENT=single-unix` and `REDIS_UNIX_SOCKET_PATH` are set. `npm test`
+excludes all topology specs from standalone runs and executes them only in their own
+deployment stage.
 
 Standalone specs read connection details from:
 
@@ -179,15 +230,9 @@ Standalone specs read connection details from:
 - `REDIS_USERNAME`
 - `REDIS_PASSWORD`
 
-Unreachable-host status tests also need a TCP address that **refuses** connections:
-
-- `REDIS_BAD_HOST` (default `127.0.0.1`)
-- `REDIS_BAD_PORT` (optional)
-
-When `REDIS_BAD_PORT` is unset, the suite prefers `6399` if that port is closed, otherwise
-it auto-picks a free ephemeral port. If you set `REDIS_BAD_PORT` yourself and something is
-listening there, the suite fails immediately with a clear error instead of reporting
-unrelated "unreachable Redis" timeouts.
+Tests that need an unreachable or misbehaving Redis start their own loopback peer on an
+ephemeral port (for example the `redis-out` not-ready case, whose peer never answers the
+handshake), so no extra address is needed.
 
 The Docker runner sets the good-host variables automatically for local deployments.
 
@@ -231,41 +276,35 @@ Node behavior and lifecycle:
 
 - `redis_in_spec.js` — `redis-in`: blocking pops, pub/sub, `xreadgroup`
 - `redis_out_spec.js` — `redis-out`: `xadd`/`zadd`/list payload shaping
-- `redis_command_spec.js` — `redis-command`: basic SET/GET/DEL round-trip
-- `redis_status_spec.js` — `node.status` and shutdown across all node types
-- `redis_lua_conn_spec.js` — Lua connection isolation across config nodes
-- `redis_credentials_spec.js` — `redis-config` secret merge from the `secrets` credential; constructor-only (no Redis) plus a guarded end-to-end auth case in the auth stage
-- `deployment_bad_port_spec.js` — unreachable-host port helper: loud failure when `REDIS_BAD_PORT` is reachable, auto-pick when default 6399 is occupied (no Redis needed)
+- `redis_command_spec.js` — `redis-command` argument and Params rows, SELECT warning, Block mode, and the "routes to its own config's DB" table for command, out and Lua
+- `redis_status_spec.js` — real Node-RED harness: reachable/unreachable status for every node type (one table), `CLIENT KILL` reconnect, join while reconnecting, graceful close (QUIT count, rejected-QUIT proxy), missing config, maintNotifications rule, and the `POST /redis-config/test` route (success, redaction, Sentinel `ROLE`). It picks its own closed port
+- `redis_instance_spec.js` — `redis-instance` client in flow/global context, close clears it, and the context-store rule. One Node-RED child for each `contextStorage` layout (settings are JSON, so a `require()`d store module object cannot be tested)
+- `redis_credentials_spec.js` — `redis-config` secret merge: fake servers record the AUTH each configuration sends (single, legacy, env, cluster, Sentinel); `GET /flows` shows no secret; a guarded end-to-end auth case in the auth stage
 
 Command-family coverage, all driving `redis-command` through `client.call`:
 
-- `bit_`, `geo_`, `hash_`, `hyperloglog_`, `key_`, `list_`, `scripting_`, `server_`,
-  `set_`, `sorted_set_`, `stream_`, `string_commands_spec.js`
-- Redis 8.10 core coverage stays in those matching command-family specs: `HIMPORT` and ordinary
-  hash compatibility; `LMOVEM`/`BLMOVEM` ordering, timeout, and shutdown; `SUNIONCARD`/
-  `SDIFFCARD`; `XREAD`/`XREADGROUP` `MAXCOUNT` and `MAXSIZE`; the `script_runner` metadata flag;
-  expanded `SLOWLOG GET` replies; and compact-hash metrics. Each of these cases uses
-  `test/helpers/capability.js` to self-skip when run against Valkey (or an older Redis)
-- `scripting_commands_spec.js` additionally drives the `redis-lua-script` node directly for
-  read-only (`EVAL_RO`/`EVALSHA_RO`), Function mode (`FCALL`/`FCALL_RO`, reload recovery), and
-  block mode — including a server-side dedicated-connection proof that sets an ioredis
-  `connectionName` on the config and counts named connections via `CLIENT LIST`
-  (non-block nodes must pool onto one connection; each block node must add its own)
-- `redis_8_10_commands_spec.js` — one representative test per Redis data-type family with no
-  existing spec home: the Array type, Vector Sets, `INCREX`, `XNACK`, and the bundled modules
-  (`JSON.*`, `BF.*`, `CF.*`, `CMS.*`, `TOPK.*`, `TDIGEST.*`, `TS.*`), plus the safe `BACKUP HELP`
-  path (`BACKUP`'s other subcommands are `@admin`/`@dangerous` and excluded from the datalist).
-  It also covers Redis 8.10's Search additions, JSONPath expression families and native syntax
-  errors, Time Series additions including blocking `TS.READ` shutdown and `EXCLUDEEMPTY` in
-  both range directions, and a regression suite for three Redis 8.10 bug fixes: the ACL
-  key-permission bypass on `SORT`/`GEORADIUS`/`GEORADIUSBYMEMBER`/`XREAD`/`XREADGROUP`, `SET`
-  rejecting mutually exclusive `NX`/`XX`/`IF*` options, and `VADD ... CAS SETATTR`'s attribute
-  count. Not an exhaustive per-command suite — the generic dispatch path plus one case per
-  family is the contract. Each case uses a command or syntax capability check when the
-  connected server doesn't support that feature, so those feature blocks also self-skip on
-  Valkey or an older Redis. The file also compares the live `redis-command` datalist with
+- `redis_command_matrix_spec.js` — string, list, hash, set, sorted-set, hyperloglog, bit and geo
+  families as one table on the real Node-RED harness: one deploy, one row for each argument shape,
+  reply shape and specially dispatched command; rows for commands the server lacks self-skip
+- `redis_command_matrix_server_spec.js` — the key, stream, server and Redis 8.10/8.12 command
+  families on the real Node-RED harness. One deploy holds one row per argument or reply shape
+  the `redis-command` node produces (SCAN cursor, SORT, DUMP/RESTORE buffer, stream nested
+  arrays and the lowercase `xread`/`xreadgroup` dispatch, flattened RESP3 maps such as
+  `XINFO`, `COMMAND DOCS`, `ACL GETUSER`, `FT.INFO`, Block-mode `TS.READ`, a Catch error).
+  Each row is seeded through a direct client and checked inside the flow. Rows for commands the
+  server lacks (the Array type, Vector Sets, `XNACK`, `MAXCOUNT`/`MAXSIZE`, the bundled
+  modules, `BACKUP`) self-skip from `COMMAND INFO`, so Valkey skips them. `SLOWLOG GET` changes
+  `slowlog-log-slower-than` and restores it in `finally`; the `ACL` test user is deleted in
+  `after`. One more test redeploys while a Block-mode `XREAD` is blocked.
+- `redis_lua_spec.js` — `redis-lua-script` on the real Node-RED harness: Script mode
+  (`EVAL`/`EVAL_RO`, stored `EVALSHA`/`EVALSHA_RO` with `NOSCRIPT` recovery), Function mode
+  (`FCALL`/`FCALL_RO`, "Function not found" recovery, reload coalescing), keys/ARGV handling,
+  configuration and load-failure status, block mode (CLIENT LIST proof of the dedicated
+  connection), close during a load or an in-flight `FCALL`, and the shared-connection status
+  fan-out (`CLIENT KILL ID`). The Redis commands each node sends are observed with `MONITOR`
+- `redis_command_datalist_spec.js` — compares the live `redis-command` datalist with
   `COMMAND LIST`: every command the deployed Redis supports must be suggested or named in
-  `DATALIST_EXCLUSIONS`, and every suggestion must be supported. That current-target audit
+  `DATALIST_EXCLUSIONS`, and every suggestion must be supported. This current-target audit
   self-skips when `COMMAND LIST` itself is unsupported (a pre-7.0 subcommand) or when the
   connected server is Valkey (whose command catalog structurally lacks Redis's bundled
   modules); it is not a compatibility-floor check
@@ -311,15 +350,13 @@ Helpers:
   about 50 ms, so a record can arrive after `mark()` although Node-RED emitted it before. Give
   each node a unique id in each test, and use `sequence` when one node changes state twice.
   `stop()` ends every active `waitFor()` first. It sends SIGTERM and waits 20 s. It throws if it needed SIGKILL, because a killed child
-  writes no coverage. Replaces `node-red-node-test-helper` (T4).
+  writes no coverage. Replaced `node-red-node-test-helper`, which is no longer a dependency.
 - `test/helpers/flows.js` — flow builders for the harness: `flow()` puts nodes on a tab with
   x/y, plus `debug`, `inject`, `catchNode`, `complete` and `check` (asserts inside the flow,
   because the Debug node re-encodes values)
 - `test/helpers/deployment.js` — active standalone Redis config and direct clients
-- `test/helpers/cleanup.js` — pattern cleanup for standalone deployments
-- `test/helpers/topology.js` — Node-RED flow invocation helpers for topology specs
-- `test/helpers/cluster-prone.js` — shared same-slot and cross-slot Redis 7.2 command matrix for Cluster, Sentinel, and MemoryDB
-- `test/helpers/wait.js` — polls node properties and Redis client state (subscriptions and blocked commands) instead of guessing fixed delays
+- `test/helpers/topology.js` — batch cases (inject -> node -> check -> debug, plus a Catch node) for the topology specs: `caseFlow`, `runSequence`, `runBatch`, `runPubsubBlocking`
+- `test/helpers/cluster-prone.js` — one case per routing class for Cluster, Sentinel, and MemoryDB
 - `test/helpers/capability.js` — `isCommandSupported(command)` (a `COMMAND INFO` check) and
   `isCallSyntaxSupported(args)` (tries the call, treats a syntax error as "unsupported") for
   self-skipping Redis-8.10-only test cases scattered across the command-family specs when run
@@ -359,22 +396,19 @@ and reasons:
 
 Behavioral specs follow one pattern:
 
-1. `helper.load(redisNode, flow, cb)` boots a flow made of plain JS objects, including a
-   `redis-config` node and `helper` sink nodes.
-2. `helper.getNode(id)` grabs a node instance.
-3. Tests drive it with `node.receive(msg)` and assert messages from helper sink nodes.
-4. `afterEach` unloads Node-RED, then deletes namespaced Redis keys.
+1. `startNodeRed()` in `before()` starts one real Node-RED child for the spec file.
+2. `nr.deploy(flows)` deploys many unique-id inject -> node -> check -> debug chains at once.
+3. Tests inject, then `nr.waitFor(...)` the debug, status and Catch records, or use direct Redis
+   clients and MONITOR.
+4. `after()` deletes namespaced Redis keys and calls `nr.stop()`.
 
-All test keys must be namespaced and explicitly cleaned. Do not use shared-test `FLUSHDB`.
-`SCRIPT FLUSH` is acceptable only when a test is specifically exercising script-cache
-reload behavior.
+All test keys must be namespaced (`test:t4:<file>:`) and explicitly cleaned. Do not use
+shared-test `FLUSHDB`. `SCRIPT FLUSH` is acceptable only when a test is specifically exercising
+script-cache reload behavior.
 
-Topology specs exercise Redis 7.2-supported commands that are easy to misuse in sharded
-or discovered deployments: multi-key string/key commands, set and sorted-set algebra,
-HyperLogLog merges, multi-stream reads, multi-key blocking pops, transactions, Lua
-scripts, `KEYS`/`SCAN`/`DBSIZE`, and `SELECT`. Cluster and MemoryDB assert both hash-tagged
-same-slot success and deliberate cross-slot failures; Sentinel asserts the same command
-surface against the discovered primary.
+Topology specs run one case per routing class (see `test/helpers/cluster-prone.js`): single
+key, multi-key in one slot, multi-key across slots (Cluster and MemoryDB expect CROSSSLOT),
+streams, blocking commands, transactions (Sentinel only) and Lua.
 
 ## Regression strategy
 

@@ -1,596 +1,310 @@
 "use strict";
 
-const assert = require("assert");
-const { describe, it, beforeEach, afterEach } = require("node:test");
-const helper = require("node-red-node-test-helper");
+// redis-config, redis-command, redis-in/out and redis-lua-script through Redis Sentinel
+// discovery, on the real Node-RED harness. Runs only for the Sentinel deployments. The routing
+// classes come from helpers/cluster-prone.js; everything is observed through the admin API,
+// /comms and direct clients. The failover case runs last: it changes the primary.
+const { describe, it, before, after } = require("node:test");
+const { on } = require("node:events");
+const assert = require("node:assert/strict");
 const Redis = require("ioredis");
-const redisNode = require("../redis.js");
-const { commandNode, helperNode, invoke, load } = require("./helpers/topology");
-const { waitForBlockedCommand, waitForNodeProp, waitForSubscription } = require("./helpers/wait");
-const { clusterProneFlow, runClusterProneSuccessCases } = require("./helpers/cluster-prone");
+const { authCases, routingClasses } = require("./helpers/cluster-prone");
+const { startNodeRed } = require("./helpers/node-red");
+const {
+  caseFlow,
+  runOne,
+  runPubsubBlocking,
+  runSequence,
+  statusOf,
+} = require("./helpers/topology");
+const { catchNode, debug, inject } = require("./helpers/flows");
 
-helper.init(require.resolve("node-red"));
-
-// Reused verbatim for the Valkey sentinel deployment (valkey-sentinel-auth) — same bootstrap,
-// same ACL syntax; only the underlying engine differs.
-const SENTINEL_DEPLOYMENTS = new Set(["sentinel-auth", "valkey-sentinel-auth"]);
-const describeSentinel = SENTINEL_DEPLOYMENTS.has(process.env.REDIS_DEPLOYMENT)
+// The same spec runs against the Valkey Sentinel deployment (valkey-sentinel-auth).
+const describeSentinel = ["sentinel-auth", "valkey-sentinel-auth"].includes(
+  process.env.REDIS_DEPLOYMENT
+)
   ? describe
   : describe.skip;
 
-function auth() {
-  return {
-    username: process.env.REDIS_USERNAME,
-    password: process.env.REDIS_PASSWORD,
-  };
-}
+const P = "test:t4:sentinel:";
+const T = { timeout: 60_000 };
+const user = process.env.REDIS_USERNAME;
+const MASTER = process.env.REDIS_SENTINEL_MASTER_NAME || "mymaster";
 
-function sentinelEndpoints() {
-  return (process.env.REDIS_SENTINELS || "127.0.0.1:26379,127.0.0.1:26380,127.0.0.1:26381")
+const sentinelEndpoints = () =>
+  (process.env.REDIS_SENTINELS || "127.0.0.1:26379,127.0.0.1:26380,127.0.0.1:26381")
     .split(",")
     .map((item) => {
       const [host, port] = item.split(":");
       return { host, port: Number(port) };
     });
-}
 
-function sentinelOptions() {
-  return Object.assign(
-    {
-      sentinels: sentinelEndpoints(),
-      name: process.env.REDIS_SENTINEL_MASTER_NAME || "mymaster",
-      connectTimeout: 1000,
-      maxRetriesPerRequest: 1,
-    },
-    auth()
-  );
-}
+const sentinelOptions = (extra = {}) => ({
+  sentinels: sentinelEndpoints(),
+  name: MASTER,
+  connectTimeout: 1000,
+  maxRetriesPerRequest: 1,
+  username: user,
+  password: process.env.REDIS_PASSWORD,
+  ...extra,
+});
 
-function sentinelConfigNode() {
-  return {
-    id: "config1",
-    type: "redis-config",
-    name: "SentinelAuth",
-    options: JSON.stringify(sentinelOptions()),
-    optionsType: "json",
-    cluster: false,
-  };
-}
+const config = (extra) => ({
+  id: "config1",
+  type: "redis-config",
+  name: "SentinelAuth",
+  options: JSON.stringify(sentinelOptions(extra)),
+  optionsType: "json",
+  cluster: false,
+});
 
-function directRedis() {
-  return new Redis(sentinelOptions());
-}
+const directSentinel = () =>
+  new Redis({ ...sentinelEndpoints()[0], connectTimeout: 1000, retryStrategy: null });
 
-function directSentinel(endpoint = sentinelEndpoints()[0]) {
-  return new Redis({
-    host: endpoint.host,
-    port: endpoint.port,
-    connectTimeout: 1000,
-    maxRetriesPerRequest: 1,
-    retryStrategy: null,
-  });
-}
-
-async function currentMaster() {
-  let lastError;
-  for (const endpoint of sentinelEndpoints()) {
-    const sentinel = directSentinel(endpoint);
-    try {
-      const res = await sentinel.call(
-        "SENTINEL",
-        "get-master-addr-by-name",
-        process.env.REDIS_SENTINEL_MASTER_NAME || "mymaster"
-      );
-      sentinel.disconnect();
-      return { host: res[0], port: Number(res[1]) };
-    } catch (err) {
-      lastError = err;
-      sentinel.disconnect();
-    }
-  }
-  throw lastError || new Error("No sentinel returned a master");
-}
-
-async function waitForMasterChange(oldPort) {
-  const deadline = Date.now() + 30000;
-  let lastMaster;
-  while (Date.now() < deadline) {
-    lastMaster = await currentMaster();
-    if (lastMaster.port !== oldPort) {
-      const client = new Redis(
-        Object.assign(
-          {
-            host: lastMaster.host,
-            port: lastMaster.port,
-            connectTimeout: 1000,
-            maxRetriesPerRequest: 1,
-            retryStrategy: null,
-          },
-          auth()
-        )
-      );
-      try {
-        const role = await client.role();
-        if (role[0] === "master") {
-          client.disconnect();
-          return lastMaster;
-        }
-      } finally {
-        client.disconnect();
-      }
-    }
-    await new Promise((resolve) => setTimeout(resolve, 500));
-  }
-  throw new Error(
-    `Sentinel did not fail over from port ${oldPort}; current=${JSON.stringify(lastMaster)}`
-  );
-}
-
-function sentinelRowToObject(row) {
-  const out = {};
-  for (let i = 0; i < row.length; i += 2) {
-    out[row[i]] = row[i + 1];
-  }
-  return out;
-}
-
-async function sentinelReplicas() {
-  let lastError;
-  for (const endpoint of sentinelEndpoints()) {
-    const sentinel = directSentinel(endpoint);
-    try {
-      const rows = await sentinel.call(
-        "SENTINEL",
-        "slaves",
-        process.env.REDIS_SENTINEL_MASTER_NAME || "mymaster"
-      );
-      sentinel.disconnect();
-      return rows.map(sentinelRowToObject);
-    } catch (err) {
-      lastError = err;
-      sentinel.disconnect();
-    }
-  }
-  throw lastError || new Error("No sentinel returned replicas");
-}
-
-async function waitForPromotableReplica() {
-  const deadline = Date.now() + 20000;
-  let replicas = [];
-  while (Date.now() < deadline) {
-    replicas = await sentinelReplicas();
-    if (
-      replicas.some((replica) => {
-        const flags = String(replica.flags || "");
-        return (
-          !flags.includes("s_down") &&
-          !flags.includes("o_down") &&
-          !flags.includes("disconnected") &&
-          replica["master-link-status"] === "ok" &&
-          replica["slave-priority"] !== "0"
-        );
-      })
-    ) {
-      return;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 500));
-  }
-  throw new Error(`Sentinel has no promotable replica: ${JSON.stringify(replicas)}`);
-}
-
-async function requestFailover() {
-  const deadline = Date.now() + 25000;
-  let lastError;
-  while (Date.now() < deadline) {
-    await waitForPromotableReplica();
-    const sentinel = directSentinel();
-    try {
-      await sentinel.call(
-        "SENTINEL",
-        "failover",
-        process.env.REDIS_SENTINEL_MASTER_NAME || "mymaster"
-      );
-      sentinel.disconnect();
-      return;
-    } catch (err) {
-      lastError = err;
-      sentinel.disconnect();
-      if (!err.message || !/NOGOODSLAVE/i.test(err.message)) {
-        throw err;
-      }
-    }
-    await new Promise((resolve) => setTimeout(resolve, 500));
-  }
-  throw lastError || new Error("Sentinel failover did not start");
-}
-
-async function cleanupSentinelKeys() {
-  const client = directRedis();
-  try {
-    const keys = await client.keys("test:sentinel:*");
-    if (keys.length > 0) {
-      await client.del(keys);
-    }
-  } finally {
-    client.disconnect();
-  }
-}
-
-function commandFlow(defs) {
-  const flow = [sentinelConfigNode()];
-  defs.forEach((def) => {
-    flow.push(commandNode(def.id, def.command));
-    flow.push(helperNode(def.id));
-  });
-  return flow;
-}
-
-async function loadScriptOnSentinel(script) {
-  const client = directRedis();
-  try {
-    return await client.script("load", script);
-  } finally {
-    client.disconnect();
-  }
-}
+const luaNode = (fields) => ({ type: "redis-lua-script", block: false, keyval: 1, ...fields });
+const lib = (name, fn) =>
+  `#!lua name=${name}\nredis.register_function('${fn}', function(keys, args) redis.call('SET', keys[1], args[1]); return redis.call('GET', keys[1]) end)`;
 
 describeSentinel("Redis Sentinel auth deployment", () => {
+  let nr;
+  let admin;
+  let classes;
+
+  const cleanup = async () => {
+    const keys = await admin.keys(`${P}*`);
+    for (const key of keys) {
+      await admin.del(key);
+    }
+  };
+
+  before(async () => {
+    nr = await startNodeRed();
+    try {
+      admin = new Redis(sentinelOptions());
+      await cleanup();
+      // EVALSHA needs the script on the primary
+      const scriptSha = await admin.script(
+        "load",
+        "redis.call('SET', KEYS[1], ARGV[1]); redis.call('SET', KEYS[2], ARGV[1]); return {redis.call('GET', KEYS[1]), redis.call('GET', KEYS[2])}"
+      );
+      classes = routingClasses(P, { scriptSha, transaction: true });
+      await nr.deploy(caseFlow(config(), [...authCases(user), ...Object.values(classes).flat()]));
+    } catch (err) {
+      admin?.disconnect();
+      await nr.stop();
+      throw err;
+    }
+  });
+
+  after(async () => {
+    try {
+      if (admin) {
+        await cleanup();
+      }
+    } finally {
+      admin?.disconnect();
+      await nr.stop();
+    }
+  });
+
+  it("redis-config's connection test discovers the primary and verifies its role", T, async () => {
+    const res = await nr.api("POST", "/redis-config/test", {
+      id: "config1",
+      cluster: false,
+      optionsType: "json",
+      options: JSON.stringify(sentinelOptions()),
+    });
+    assert.equal(res.success, true);
+    assert.equal(res.response, "PONG");
+    assert.equal(res.roleVerified, true);
+    assert.ok(res.durationMs < 11_000);
+  });
+
+  it("redis-command runs on the authenticated Sentinel connection", T, async () => {
+    await runSequence(nr, authCases(user));
+  });
+
+  for (const name of Object.keys(routingClasses(P, { transaction: true }))) {
+    it(`routes ${name} through Sentinel discovery`, T, async () => {
+      await runSequence(nr, classes[name]);
+    });
+  }
+
+  it("redis-in subscribes and runs a blocking list read through Sentinel", T, async () => {
+    const listKey = `${P}blocking:list`;
+    await runPubsubBlocking(nr, config(), {
+      channel: `${P}pubsub`,
+      listKey,
+      push: () => admin.rpush(listKey, "queued"),
+    });
+  });
+
   it(
-    "redis-config's connection test discovers the primary and verifies its role with ROLE",
-    { timeout: 15000 },
-    async function () {
-      await helper.load(redisNode, [sentinelConfigNode()]);
-      const res = await helper
-        .request()
-        .post("/redis-config/test")
-        .send({
-          id: "config1",
-          cluster: false,
-          optionsType: "json",
-          options: JSON.stringify(sentinelOptions()),
-        })
-        .expect(200);
-      assert.strictEqual(res.body.success, true);
-      assert.strictEqual(res.body.response, "PONG");
-      assert.strictEqual(res.body.roleVerified, true);
-      assert.ok(res.body.durationMs < 11000);
+    "redis-lua-script runs scripts and functions, each block node on its own connection",
+    T,
+    async () => {
+      // The connectionName shows, server side, that each block node opened its own connection
+      // while the other nodes share one pooled connection: 1 shared + 1 per block node.
+      const CONN_NAME = "t4-sentinel-lua";
+      const cases = [
+        {
+          id: "shared",
+          node: luaNode({ keyval: 0, stored: false, func: "return 1" }),
+          check: "assert.equal(msg.payload, 1);",
+        },
+        {
+          id: "script",
+          node: luaNode({
+            stored: false,
+            func: "redis.call('SET', KEYS[1], ARGV[1])\nreturn redis.call('GET', KEYS[1])",
+          }),
+          payload: [`${P}lua`, "script-value"],
+          check: `assert.equal(msg.payload, "script-value");`,
+        },
+        {
+          id: "fn",
+          node: luaNode({
+            mode: "function",
+            readonly: false,
+            func: lib("t4sentinellib", "t4sentinelfn"),
+            fname: "t4sentinelfn",
+          }),
+          payload: [`${P}fn`, "fn-value"],
+          check: `assert.equal(msg.payload, "fn-value");`,
+        },
+        {
+          // reads back what the function wrote
+          id: "ro",
+          node: luaNode({
+            mode: "script",
+            readonly: true,
+            stored: false,
+            func: "return redis.call('GET', KEYS[1])",
+          }),
+          payload: [`${P}fn`],
+          check: `assert.equal(msg.payload, "fn-value");`,
+        },
+        {
+          id: "blk-script",
+          node: luaNode({
+            stored: false,
+            block: true,
+            func: "redis.call('SET', KEYS[1], ARGV[1]); return redis.call('GET', KEYS[1])",
+          }),
+          payload: [`${P}blk`, "s-value"],
+          check: `assert.equal(msg.payload, "s-value");`,
+        },
+        {
+          id: "blk-fn",
+          node: luaNode({
+            mode: "function",
+            readonly: false,
+            block: true,
+            func: lib("t4blocksentinellib", "t4blocksentinelfn"),
+            fname: "t4blocksentinelfn",
+          }),
+          payload: [`${P}blkfn`, "f-value"],
+          check: `assert.equal(msg.payload, "f-value");`,
+        },
+      ];
+      await nr.deploy(caseFlow(config({ connectionName: CONN_NAME }), cases));
+      await statusOf(nr, "fn", "library loaded");
+      await statusOf(nr, "blk-fn", "library loaded");
+      await runSequence(nr, cases);
+      const named = (await admin.client("list"))
+        .split("\n")
+        .filter((line) => line.includes(` name=${CONN_NAME} `));
+      assert.equal(
+        named.length,
+        3,
+        `expected 3 connections named ${CONN_NAME}, got ${named.length}:\n${named.join("\n")}`
+      );
     }
   );
 
-  beforeEach(function (t, done) {
-    helper.startServer(done);
-  });
-
-  afterEach(function (t, done) {
-    helper
-      .unload()
-      .then(cleanupSentinelKeys)
-      .then(() => helper.stopServer(done))
-      .catch(done);
-  });
-
-  it(
-    "runs command and simple Lua coverage through Sentinel discovery",
-    { timeout: 40000 },
-    async function () {
-      const flow = commandFlow([
-        { id: "ping", command: "PING" },
-        { id: "acl", command: "ACL" },
-        { id: "set", command: "SET" },
-        { id: "get", command: "GET" },
-        { id: "del", command: "DEL" },
-      ]);
-      flow.push({
-        id: "lua-node",
-        type: "redis-lua-script",
+  it("redis-command reconnects through Sentinel after a failover", T, async () => {
+    const key = `${P}failover`;
+    const set = (id, value) => ({
+      id,
+      command: "SET",
+      topic: key,
+      payload: value,
+      check: `assert.equal(msg.payload, "OK");`,
+    });
+    const get = (id, value) => ({
+      id,
+      command: "GET",
+      topic: key,
+      check: `assert.equal(msg.payload, ${JSON.stringify(value)});`,
+    });
+    const before = [set("set1", "before"), get("get1", "before")];
+    const afterCases = [set("set2", "after"), get("get2", "after")];
+    // INFO through the same config reports which server handled the command
+    const probe = [
+      inject("i-role", undefined, ["c-role"]),
+      {
+        id: "c-role",
+        type: "redis-command",
         server: "config1",
-        name: "sentinel-lua",
-        keyval: 1,
-        func: "redis.call('SET', KEYS[1], ARGV[1])\nreturn redis.call('GET', KEYS[1])",
-        stored: false,
-        block: false,
-        wires: [["lua-helper"]],
+        command: "INFO",
+        name: "INFO",
+        topic: "",
+        params: "[]",
+        wires: [["f-role"]],
+      },
+      {
+        id: "f-role",
+        type: "function",
+        outputs: 1,
+        func: `const text = String(msg.payload);
+return { payload: { role: /^role:(\\w+)/m.exec(text)?.[1], port: Number(/^tcp_port:(\\d+)/m.exec(text)?.[1]) } };`,
+        wires: [["d-role"]],
+      },
+      catchNode("x-role", ["c-role"], ["d-role"]),
+      debug("d-role"),
+    ];
+    await nr.deploy([...caseFlow(config(), [...before, ...afterCases], probe)]);
+    await runSequence(nr, before);
+
+    // +switch-master is the event that ends the failover: subscribe before asking for it
+    const cursor = nr.mark();
+    const subscriber = directSentinel();
+    const requester = directSentinel();
+    let promoted;
+    try {
+      await subscriber.subscribe("+switch-master");
+      const switched = on(subscriber, "message", { signal: AbortSignal.timeout(40_000) });
+      await requester.call("SENTINEL", "failover", MASTER);
+      for await (const [, message] of switched) {
+        assert.match(message, new RegExp(`^${MASTER} `));
+        // "<name> <old host> <old port> <new host> <new port>"
+        const [, , oldPort, , newPort] = message.split(" ");
+        assert.notEqual(newPort, oldPort);
+        promoted = Number(newPort);
+        break;
+      }
+    } finally {
+      subscriber.disconnect();
+      requester.disconnect();
+    }
+
+    // The node's connection to the old primary is closed by Sentinel: wait for its reconnect
+    // sequence, then ask the server it reached. A reconnect that lands on a node that is not
+    // yet the promoted primary is retried only on the next reconnect event.
+    const status = (text) => (d, rec) => rec.id === "c-role" && d.text === text;
+    let from = cursor;
+    for (;;) {
+      await nr.waitFor("status", status("connected"), {
+        after: from,
+        ms: 40_000,
+        sequence: [status("reconnecting")],
       });
-      flow.push(helperNode("lua"));
-
-      await load(helper, redisNode, flow);
-
-      (await invoke(helper, "ping")).should.equal("PONG");
-      (await invoke(helper, "acl", { payload: ["WHOAMI"] })).should.equal(
-        process.env.REDIS_USERNAME
-      );
-      (
-        await invoke(helper, "set", {
-          topic: "test:sentinel:basic",
-          payload: "value",
-        })
-      ).should.equal("OK");
-      (await invoke(helper, "get", { topic: "test:sentinel:basic" })).should.equal("value");
-      (
-        await invoke(helper, "lua", {
-          payload: ["test:sentinel:lua", "script-value"],
-        })
-      ).should.equal("script-value");
-      (
-        await invoke(helper, "del", {
-          payload: ["test:sentinel:basic", "test:sentinel:lua"],
-        })
-      ).should.be.a.Number();
-    }
-  );
-
-  it(
-    "runs FCALL and read-only EVAL through Sentinel discovery",
-    { timeout: 40000 },
-    async function () {
-      const lib = [
-        "#!lua name=sentinellib",
-        "redis.register_function('sentinelfn', function(keys, args) redis.call('SET', keys[1], args[1]); return redis.call('GET', keys[1]) end)",
-      ].join("\n");
-      const flow = [
-        sentinelConfigNode(),
-        {
-          id: "fn-node",
-          type: "redis-lua-script",
-          server: "config1",
-          name: "sentinel-fn",
-          mode: "function",
-          readonly: false,
-          keyval: 1,
-          func: lib,
-          fname: "sentinelfn",
-          block: false,
-          wires: [["fn-helper"]],
-        },
-        helperNode("fn"),
-        {
-          id: "ro-node",
-          type: "redis-lua-script",
-          server: "config1",
-          name: "sentinel-ro",
-          mode: "script",
-          readonly: true,
-          stored: false,
-          keyval: 1,
-          func: "return redis.call('GET', KEYS[1])",
-          block: false,
-          wires: [["ro-helper"]],
-        },
-        helperNode("ro"),
-      ];
-
-      await load(helper, redisNode, flow);
-
-      const fnNode = helper.getNode("fn-node");
-      await waitForNodeProp(fnNode, "libname");
-      (await invoke(helper, "fn", { payload: ["test:sentinel:fn", "fn-value"] })).should.equal(
-        "fn-value"
-      );
-      // Seed via the function, then read it back read-only.
-      (await invoke(helper, "ro", { payload: ["test:sentinel:fn"] })).should.equal("fn-value");
-    }
-  );
-
-  it(
-    "runs block-mode (dedicated connection) Script and Function through Sentinel",
-    { timeout: 40000 },
-    async function () {
-      // The config carries an ioredis connectionName so the master's CLIENT LIST
-      // proves, server-side, that each block node opened its own connection
-      // while the non-block node uses the shared pooled one.
-      const CONN_NAME = "lua-block-sentinel";
-      const lib = [
-        "#!lua name=blocksentinellib",
-        "redis.register_function('blocksentinelfn', function(keys, args) redis.call('SET', keys[1], args[1]); return redis.call('GET', keys[1]) end)",
-      ].join("\n");
-      const namedConfig = {
-        id: "config1",
-        type: "redis-config",
-        name: "SentinelAuthNamed",
-        options: JSON.stringify(Object.assign(sentinelOptions(), { connectionName: CONN_NAME })),
-        optionsType: "json",
-        cluster: false,
-      };
-      const flow = [
-        namedConfig,
-        {
-          id: "shared-script-node",
-          type: "redis-lua-script",
-          server: "config1",
-          name: "sentinel-shared-script",
-          mode: "script",
-          readonly: false,
-          stored: false,
-          keyval: 0,
-          func: "return 1",
-          block: false,
-          wires: [["shared-script-helper"]],
-        },
-        helperNode("shared-script"),
-        {
-          id: "blk-script-node",
-          type: "redis-lua-script",
-          server: "config1",
-          name: "sentinel-block-script",
-          mode: "script",
-          readonly: false,
-          stored: false,
-          keyval: 1,
-          func: "redis.call('SET', KEYS[1], ARGV[1]); return redis.call('GET', KEYS[1])",
-          block: true,
-          wires: [["blk-script-helper"]],
-        },
-        helperNode("blk-script"),
-        {
-          id: "blk-fn-node",
-          type: "redis-lua-script",
-          server: "config1",
-          name: "sentinel-block-fn",
-          mode: "function",
-          readonly: false,
-          keyval: 1,
-          func: lib,
-          fname: "blocksentinelfn",
-          block: true,
-          wires: [["blk-fn-helper"]],
-        },
-        helperNode("blk-fn"),
-      ];
-
-      await load(helper, redisNode, flow);
-
-      (await invoke(helper, "shared-script", { payload: [] })).should.equal(1);
-      (
-        await invoke(helper, "blk-script", { payload: ["test:sentinel:blk", "s-value"] })
-      ).should.equal("s-value");
-
-      const fnNode = helper.getNode("blk-fn-node");
-      await waitForNodeProp(fnNode, "libname");
-      (
-        await invoke(helper, "blk-fn", { payload: ["test:sentinel:blkfn", "f-value"] })
-      ).should.equal("f-value");
-
-      // Server-side dedication proof on the discovered master.
-      const admin = directRedis();
-      try {
-        const list = await admin.client("list");
-        const named = list.split("\n").filter((line) => line.includes(` name=${CONN_NAME} `));
-        named.length.should.equal(
-          3,
-          `expected exactly 3 master connections named ${CONN_NAME} ` +
-            `(1 shared pool + 1 per block node), got ${named.length}:\n${named.join("\n")}`
-        );
-      } finally {
-        admin.disconnect();
+      from = nr.mark();
+      const reply = (await runOne(nr, { id: "role" })).payload;
+      if (reply?.role === "master" && reply.port === promoted) {
+        break;
       }
     }
-  );
-
-  it("supports pub/sub and blocking list input nodes", { timeout: 40000 }, async function () {
-    const channel = "test:sentinel:pubsub";
-    const listKey = "test:sentinel:blocking:list";
-    const flow = [
-      sentinelConfigNode(),
-      {
-        id: "sub",
-        type: "redis-in",
-        server: "config1",
-        command: "subscribe",
-        topic: channel,
-        obj: false,
-        timeout: 0,
-        groupname: "",
-        consumername: "",
-        wires: [["sub-helper"]],
-      },
-      { id: "sub-helper", type: "helper" },
-      {
-        id: "pop",
-        type: "redis-in",
-        server: "config1",
-        command: "blpop",
-        topic: listKey,
-        obj: false,
-        timeout: 2,
-        groupname: "",
-        consumername: "",
-        wires: [["pop-helper"]],
-      },
-      { id: "pop-helper", type: "helper" },
-      {
-        id: "pub-out",
-        type: "redis-out",
-        server: "config1",
-        command: "publish",
-        topic: channel,
-        obj: false,
-        wires: [],
-      },
-    ];
-
-    await load(helper, redisNode, flow);
-
-    const subMessage = new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("pub/sub timed out")), 7000);
-      helper.getNode("sub-helper").once("input", (msg) => {
-        clearTimeout(timer);
-        resolve(msg);
-      });
-    });
-    const pubsubClient = directRedis();
-    try {
-      await waitForSubscription(pubsubClient, channel);
-    } finally {
-      pubsubClient.disconnect();
-    }
-    helper.getNode("pub-out").receive({ payload: "hello" });
-    const received = await subMessage;
-    received.topic.should.equal(channel);
-    received.payload.should.equal("hello");
-
-    const popMessage = new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("blpop timed out")), 7000);
-      helper.getNode("pop-helper").once("input", (msg) => {
-        clearTimeout(timer);
-        resolve(msg);
-      });
-    });
-    const client = directRedis();
-    await waitForBlockedCommand(client, "blpop");
-    await client.rpush(listKey, "queued");
-    client.disconnect();
-    const popped = await popMessage;
-    popped.topic.should.equal(listKey);
-    popped.payload.should.equal("queued");
-  });
-
-  it(
-    "runs Redis 7.2 cluster-prone commands through Sentinel",
-    { timeout: 40000 },
-    async function () {
-      const script =
-        "redis.call('SET', KEYS[1], ARGV[1]); redis.call('SET', KEYS[2], ARGV[1]); return {redis.call('GET', KEYS[1]), redis.call('GET', KEYS[2])}";
-      const scriptSha = await loadScriptOnSentinel(script);
-      await load(helper, redisNode, clusterProneFlow(sentinelConfigNode()));
-
-      await runClusterProneSuccessCases(helper, {
-        prefix: "test:sentinel",
-        scriptSha,
-        selectSupported: true,
-      });
-    }
-  );
-
-  it("reconnects through Sentinel after a failover", { timeout: 40000 }, async function () {
-    const flow = commandFlow([
-      { id: "set", command: "SET" },
-      { id: "get", command: "GET" },
-    ]);
-    await load(helper, redisNode, flow);
-
-    (
-      await invoke(helper, "set", {
-        topic: "test:sentinel:failover",
-        payload: "before",
-      })
-    ).should.equal("OK");
-    (await invoke(helper, "get", { topic: "test:sentinel:failover" })).should.equal("before");
-
-    const before = await currentMaster();
-    await requestFailover();
-    await waitForMasterChange(before.port);
-
-    (
-      await invoke(
-        helper,
-        "set",
-        {
-          topic: "test:sentinel:failover",
-          payload: "after",
-        },
-        15000
-      )
-    ).should.equal("OK");
-    (await invoke(helper, "get", { topic: "test:sentinel:failover" }, 15000)).should.equal("after");
+    await runSequence(nr, afterCases);
   });
 });

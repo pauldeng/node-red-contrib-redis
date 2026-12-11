@@ -75,15 +75,11 @@ async function useEnvConnection(page, envName) {
   await clickConnectionTest(page, "#redis-config-tab-options");
 }
 
+// The save browser selects its folder after the library list loads: wait for the selected row.
 async function waitForLibrarySaveFolder(page) {
-  await page.waitForFunction(() => {
-    const browser = $("#red-ui-library-dialog-save-browser .red-ui-treeList");
-    if (browser.length === 0 || typeof browser.treeList !== "function") {
-      return false;
-    }
-    const selected = browser.treeList("selected");
-    return selected && Array.isArray(selected.children);
-  });
+  await page
+    .locator("#red-ui-library-dialog-save-browser .red-ui-treeList-label.selected")
+    .waitFor({ state: "visible", timeout: 10_000 });
 }
 
 test.describe("Node-RED Redis editor", () => {
@@ -354,14 +350,19 @@ test.describe("Node-RED Redis editor", () => {
     );
     await expect(page.locator("#red-ui-library-dialog-save-button")).toBeEnabled();
     await waitForLibrarySaveFolder(page);
-    const saveResponsePromise = page.waitForResponse((response) => {
-      return (
+    // The iterator exists before the click, so the save response cannot be missed (A1).
+    const responses = on(page, "response", { signal: AbortSignal.timeout(10_000) });
+    await page.locator("#red-ui-library-dialog-save-button").click();
+    let saveResponse;
+    for await (const [response] of responses) {
+      if (
         response.request().method() === "POST" &&
         response.url().includes("/library/local/functions/")
-      );
-    });
-    await page.locator("#red-ui-library-dialog-save-button").click();
-    const saveResponse = await saveResponsePromise;
+      ) {
+        saveResponse = response;
+        break;
+      }
+    }
     expect(saveResponse.ok()).toBeTruthy();
 
     const savedFile = path.join(nodeRed.userDir, "lib", "functions", "stored-block-test.lua");

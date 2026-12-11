@@ -214,13 +214,13 @@ The **Command** field is a free-text input backed by a `<datalist>` of suggestio
 from the Redis 8.10 command catalog (retired RedisAI/RedisGraph/RedisGears entries removed;
 administrative, replication, connection-lifecycle, and destructive commands such as
 `FLUSHALL`, `SHUTDOWN`, `QUIT`, `FT.DROPINDEX`, and `BACKUP` are deliberately not suggested —
-see the `DATALIST_EXCLUSIONS` list in `../test/redis_8_10_commands_spec.js` for the exact,
+see the `DATALIST_EXCLUSIONS` list in `../test/redis_command_datalist_spec.js` for the exact,
 reasoned set, mostly identified by the server's own `@admin`/`@dangerous` ACL categories).
 It still accepts any command name, suggested or not — including newer Redis commands
 (`INCREX`, `XNACK`, `HIMPORT`, `LMOVEM`/`BLMOVEM`, `SUNIONCARD`/`SDIFFCARD`, the Array family
 `AR*`, Vector Sets `V*`) and bundled-module commands (`JSON.*`, `BF.*`, `CF.*`, `CMS.*`,
 `TOPK.*`, `TDIGEST.*`, `TS.*`, `FT.ALIASLIST`) — via the same generic `client.call(command,
-...)` dispatch. `redis_8_10_commands_spec.js` also runs a full-coverage check against a live
+...)` dispatch. `redis_command_datalist_spec.js` runs a full-coverage check against a live
 Redis 8.10's `COMMAND LIST` (every supported command is either suggested or in the exclusion
 list, and nothing suggested is unsupported). The array lives in `../resources/redis-editor.js`.
 A Playwright test checks that the editor renders exactly that array.
@@ -241,8 +241,8 @@ Use this node for:
 Read before editing:
 
 - `../test/redis_command_spec.js`
-- `../test/redis_8_10_commands_spec.js`
-- `../test/stream_commands_spec.js`
+- `../test/redis_command_datalist_spec.js`
+- `../test/redis_command_matrix_server_spec.js`
 - `../test/redis_status_spec.js`
 
 ## `redis-lua-script`

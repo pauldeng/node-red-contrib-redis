@@ -38,33 +38,22 @@ Node behavior and lifecycle:
 - `../test/redis_out_spec.js` — `redis-out` payload shaping
 - `../test/redis_command_spec.js` — `redis-command` basic SET/GET/DEL flow
 - `../test/redis_status_spec.js` — status + shutdown across **all** node types
-- `../test/redis_lua_conn_spec.js` — Lua connection isolation across config nodes
+- `../test/redis_lua_spec.js` — `redis-lua-script`: scripts, Functions, recovery, connection isolation
+- `../test/redis_connections_spec.js`, `../test/redis_instance_spec.js` — connection registry and `redis-instance`
+- `../test/redis_status_slow_spec.js` — stalled-peer deadlines and bounded close (local only)
 - `../test/playwright/redis-editor.spec.js` — Lua editor/library UI (Playwright)
 - `../test/redis_credentials_spec.js` — `redis-config` secret merge from the `secrets` credential (single/cluster/sentinel/legacy/env) plus guarded end-to-end auth
-- `../test/deployment_bad_port_spec.js` — unreachable-host port helper (`REDIS_BAD_PORT` loud failure / auto-pick; no Redis needed)
 
-Command-family coverage (all drive `redis-command` via `client.call`):
+Command-family coverage (two table specs; each row is one argument or reply shape the
+`redis-command` node produces, checked inside the flow):
 
-- `../test/bit_commands_spec.js`
-- `../test/geo_commands_spec.js`
-- `../test/hash_commands_spec.js`
-- `../test/hyperloglog_commands_spec.js`
-- `../test/key_commands_spec.js`
-- `../test/list_commands_spec.js`
-- `../test/scripting_commands_spec.js`
-- `../test/server_commands_spec.js`
-- `../test/set_commands_spec.js`
-- `../test/sorted_set_commands_spec.js`
-- `../test/stream_commands_spec.js`
-- `../test/string_commands_spec.js`
-- `../test/redis_8_10_commands_spec.js` — representative coverage (Array, Vector Sets,
-  `INCREX`, `XNACK`, and the bundled `JSON`/`BF`/`CF`/`CMS`/`TOPK`/`TDIGEST`/`TS` modules) for
-  Redis data-type families with no existing family spec, Search/JSONPath/Time Series
-  additions, a regression suite for three Redis 8.10 ACL/argument-validation fixes, plus the
-  safe `BACKUP HELP` path and the live `redis-command` datalist-vs-`COMMAND LIST`
-  completeness check; each case self-skips via `COMMAND INFO` (or a syntax probe, see
-  `test/helpers/capability.js`) when the connected server lacks that feature — including when
-  run against Valkey, which does not bundle Redis's modules or 8.10-era commands
+- `../test/redis_command_matrix_spec.js` — argument and reply shapes (strings, hashes, lists,
+  sets, sorted sets, bit, geo, HyperLogLog, scripting)
+- `../test/redis_command_matrix_server_spec.js` — key, stream, server and Redis 8.10/8.12
+  families; rows self-skip via `COMMAND INFO` (or a syntax probe, see `test/helpers/capability.js`)
+  when the server lacks the command, including on Valkey
+- `../test/redis_command_datalist_spec.js` — the editor command list against a live
+  `COMMAND LIST` (`DATALIST_EXCLUSIONS`)
 - `../test/ioredis_v6_characterization_spec.js` — pins the legacy (pre-v6, RESP2-equivalent)
   reply shapes for `HRANDFIELD WITHVALUES`, `VSIM WITHSCORES`, `XREAD`, `XREADGROUP`, and the
   ten ioredis "sorted-set pair" commands (`zdiff`/`zinter`/`zpopmax`/`zpopmin`/`zunion`/
@@ -89,11 +78,9 @@ Browser editor coverage:
 Helper:
 
 - `../test/helpers/capability.js` — `isCommandSupported`/`isCallSyntaxSupported` self-skip checks for Redis-8.10-only test cases
-- `../test/helpers/cleanup.js`
 - `../test/helpers/cluster-prone.js`
 - `../test/helpers/deployment.js`
 - `../test/helpers/topology.js`
-- `../test/helpers/wait.js`
 
 Docker test deployments:
 
@@ -161,7 +148,7 @@ Read:
 
 - `../redis.js` `RedisCmd`
 - `../redis.html` `redis-command`
-- `../test/stream_commands_spec.js` for advanced command coverage
+- `../test/redis_command_matrix_spec.js` and `../test/redis_command_matrix_server_spec.js` for command shape coverage
 
 ### Lua
 
@@ -174,7 +161,7 @@ Read:
 
 - `../redis.js` `RedisLua`
 - `../redis.html` `redis-lua-script`
-- `../test/scripting_commands_spec.js` for runtime read-only/function behavior
+- `../test/redis_lua_spec.js` for runtime read-only/function behavior
 - `../test/playwright/redis-editor.spec.js` for real editor/library behavior
 - `../test/redis_status_spec.js`
 
@@ -241,9 +228,9 @@ keyed by `this.server.name` — the resolved config node's _display name_, which
 share a name (the common case, since `"Local"` is the default) silently shared one client
 across different servers/databases. The fix keys by `n.server`, the config-node id, which is
 unique and immutable regardless of display name (regression tests:
-`test/redis_lua_conn_spec.js`, `test/redis_out_spec.js`, `test/redis_command_spec.js` — each
+`test/redis_lua_spec.js`, `test/redis_out_spec.js`, `test/redis_command_spec.js` — each
 has a "shares the default name 'Local'" case). The `block ? n.id : n.server` split for
-`redis-command`/`redis-lua-script` is proven server-side: `test/scripting_commands_spec.js` and
+`redis-command`/`redis-lua-script` is proven server-side: `test/redis_lua_spec.js` and
 `test/redis_sentinel_deployment_spec.js` set an ioredis `connectionName` and count named
 `CLIENT LIST` entries (non-block nodes pool onto one connection; each block node adds its own).
 Always confirm intent with a human before changing any id key — it underpins subscriber mode,

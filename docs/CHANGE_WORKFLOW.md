@@ -237,7 +237,7 @@ scripts."
 1. Symptom: a stored Lua script fails with `NOSCRIPT` after Redis restarts or flushes its
    script cache, because the cached SHA1 is gone.
 2. Locate: `RedisLua` input handler in `../redis.js`; matching coverage in
-   `../test/scripting_commands_spec.js` and `../test/redis_status_spec.js`.
+   `../test/redis_lua_spec.js` and `../test/redis_status_spec.js`.
 3. Narrow change: in the stored-script branch of the input handler, catch the `EVALSHA`
    rejection, detect the `NOSCRIPT` error prefix, and fall back to the matching `EVAL`
    variant, which resends the body and re-caches it under the same SHA1 (today this is the

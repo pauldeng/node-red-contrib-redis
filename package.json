@@ -68,7 +68,6 @@
     "husky": "^9.1.7",
     "lint-staged": "^17.7.0",
     "node-red": "^5.0.10",
-    "node-red-node-test-helper": "^0.3.6",
     "playwright": "^1.65.2",
     "prettier": "^3.10.2",
     "v8-to-istanbul": "^9.3.0"

@@ -67,8 +67,8 @@ All notable changes to this project are documented here. This project follows
 
 - **Release assets.** The release workflow attaches the published `.tgz` and its `SHA256SUMS`
   file to the GitHub release. CI checks the package contents and installs the tarball into a
-  clean Node-RED 5 with npm 11 and npm 12. Workflow actions are pinned to commit SHAs, and
-  Dependabot updates them.
+  clean Node-RED 5 with npm 11 and npm 12. Workflow actions are pinned to commit SHAs. The
+  maintainer updates the pins, the images and the dependencies by hand; no scheduled job runs.
 - **One set of status listeners for each connection.** Nodes that share a Redis connection no
   longer add five listeners each, and the client keeps the default listener limit, so a real
   listener leak shows a warning.

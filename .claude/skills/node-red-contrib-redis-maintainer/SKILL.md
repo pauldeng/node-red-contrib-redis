@@ -41,27 +41,18 @@ Core files:
 `node:test` specs (`ls test/*_spec.js` for the live list — do not rely on a hard-coded count):
 
 - node behavior/lifecycle: `test/redis_in_spec.js`, `test/redis_out_spec.js`,
-  `test/redis_command_spec.js`, `test/redis_status_spec.js`,
-  `test/redis_lua_conn_spec.js`, `test/playwright/redis-editor.spec.js` (Lua editor and Library save/open),
+  `test/redis_command_spec.js`, `test/redis_status_spec.js`, `test/redis_status_slow_spec.js`,
+  `test/redis_lua_spec.js`, `test/redis_connections_spec.js`, `test/redis_instance_spec.js`,
   `test/redis_credentials_spec.js` (secret merge from the `secrets` credential),
-  `test/deployment_bad_port_spec.js` (unreachable-host port helper; no Redis needed)
-- command families, all driving `redis-command`: `test/bit_commands_spec.js`,
-  `test/geo_commands_spec.js`, `test/hash_commands_spec.js`,
-  `test/hyperloglog_commands_spec.js`, `test/key_commands_spec.js`,
-  `test/list_commands_spec.js`, `test/scripting_commands_spec.js`,
-  `test/server_commands_spec.js`, `test/set_commands_spec.js`,
-  `test/sorted_set_commands_spec.js`, `test/stream_commands_spec.js`,
-  `test/string_commands_spec.js`, `test/redis_8_10_commands_spec.js` (representative
-  coverage for Array, Vector Sets, `INCREX`/`XNACK`, the bundled JSON/Bloom/Cuckoo/
-  CMS/TopK/t-digest/Time Series/Search modules, and a regression suite for three Redis 8.10
-  ACL/argument-validation fixes, plus the safe `BACKUP HELP` path and the live
-  datalist-vs-`COMMAND LIST` completeness check; each case self-skips via
-  `test/helpers/capability.js` when unsupported — including on Valkey, this project's other
-  tested engine), `test/ioredis_v6_characterization_spec.js` (pins the legacy, pre-v6 RESP2-
-  equivalent reply shapes for `HRANDFIELD WITHVALUES`, `VSIM WITHSCORES`, `XREAD`,
-  `XREADGROUP`, and the ten ioredis "sorted-set pair" commands sent in uppercase, verified
-  against ioredis v6 + RESP3 with the `CASE_SENSITIVE_TRANSFORM_COMMANDS` dispatch-set
-  extension in `redis.js`)
+  `test/playwright/redis-editor.spec.js` (Lua editor and Library save/open)
+- command families, all driving `redis-command` as table rows: `test/redis_command_matrix_spec.js`,
+  `test/redis_command_matrix_server_spec.js` (key, stream, server, Redis 8.10/8.12 families;
+  rows self-skip via `test/helpers/capability.js` when unsupported, including on Valkey),
+  `test/redis_command_datalist_spec.js` (editor command list vs live `COMMAND LIST`),
+  `test/ioredis_v6_characterization_spec.js` (pins the legacy, pre-v6 RESP2-equivalent reply
+  shapes for `HRANDFIELD WITHVALUES`, `VSIM WITHSCORES`, `XREAD`, `XREADGROUP`, and the ten
+  ioredis "sorted-set pair" commands sent in uppercase, verified against ioredis v6 + RESP3
+  with the `CASE_SENSITIVE_TRANSFORM_COMMANDS` dispatch-set extension in `redis.js`)
 - deployment topology: `test/redis_cluster_deployment_spec.js` and
   `test/redis_sentinel_deployment_spec.js` (each reused verbatim for the matching
   `valkey-*` deployment), `test/redis_unix_socket_deployment_spec.js` (the `single-unix`
@@ -72,7 +63,6 @@ Core files:
 Supporting files:
 
 - `test/helpers/capability.js`
-- `test/helpers/cleanup.js`
 - `test/helpers/cluster-prone.js`
 - `test/helpers/deployment.js`
 - `test/helpers/topology.js`
@@ -187,7 +177,7 @@ Be careful with:
 
 Always read:
 
-- `test/stream_commands_spec.js`
+- `test/redis_command_matrix_server_spec.js` (stream rows)
 - the stream sections in `test/redis_in_spec.js` and `test/redis_out_spec.js`
 
 Be careful with:

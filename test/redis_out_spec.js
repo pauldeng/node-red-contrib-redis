@@ -1,897 +1,411 @@
 "use strict";
-const { describe, it, beforeEach, afterEach } = require("node:test");
-const helper = require("node-red-node-test-helper");
-const redisNode = require("../redis.js");
-const { cleanupKeys } = require("./helpers/cleanup");
-const { directRedis, redisConfigNode } = require("./helpers/deployment");
-const { waitForSubscription } = require("./helpers/wait");
 
-helper.init(require.resolve("node-red"));
+// redis-out on the real Node-RED harness. One deploy holds one chain for each table row:
+// inject -> source Function (sends the row's messages in order) -> redis-out. A Complete node
+// on redis-out reports each finished message (property n) and a Catch node reports errors.
+// A test reads the key one time after its completion record, so there are no fixed delays.
+const { describe, it, before, after } = require("node:test");
+const assert = require("node:assert/strict");
+const net = require("node:net");
+const { on, once } = require("node:events");
+const { onCommands } = require("./helpers/resp-peer");
+const { directRedis, redisConfigNode } = require("./helpers/deployment");
+const { catchNode, complete, debug, flow, inject } = require("./helpers/flows");
+const { startNodeRed } = require("./helpers/node-red");
 
 const CONFIG = redisConfigNode("config1", "Local");
+const P = "test:t4:out:";
+const WIDE = Object.fromEntries(Array.from({ length: 5000 }, (_, i) => ["f" + i, "v" + i]));
+const eq = (actual, expected) => assert.deepEqual(actual, expected);
 
-function direct() {
-  return directRedis();
-}
+// Debug node that shows only msg.n, so a large payload never reaches the Debug encoder.
+const debugN = (id) => ({
+  id,
+  type: "debug",
+  active: true,
+  tosidebar: true,
+  complete: "n",
+  targetType: "msg",
+  wires: [],
+});
 
-function triggerWhenReady(ready, action, done) {
-  (async () => {
-    try {
-      await ready;
-      await action();
-    } catch (err) {
-      done(err);
-    }
-  })();
-}
+// obj:true serialization (S5): one table for every command that JSON-encodes the payload.
+// The object (or member) must come back from Redis as JSON text.
+const JSON_ROWS = [
+  { command: "rpush", payload: { a: 1 }, expect: { a: 1 }, read: (c, k) => c.lrange(k, 0, -1) },
+  {
+    command: "lpush",
+    payload: { flag: true },
+    expect: { flag: true },
+    read: (c, k) => c.lrange(k, 0, -1),
+  },
+  {
+    command: "zadd",
+    payload: { score: 5, member: { id: 99, name: "task" } },
+    expect: { id: 99, name: "task" },
+    read: (c, k) => c.zrange(k, 0, -1),
+  },
+];
 
-// redis-out declares zero outputs, so a written value never becomes an observable
-// Node-RED message — poll the key itself until it holds the expected value, rather than
-// a fixed delay followed by a single check. Mirrors test/helpers/wait.js's waitForNodeProp.
-async function waitForListValue(client, key, timeoutMs = 2000) {
-  const start = Date.now();
-  for (;;) {
-    const items = await client.lrange(key, 0, -1);
-    if (items.length > 0) {
-      return items;
-    }
-    if (Date.now() - start > timeoutMs) {
-      return items;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-}
+// The Docker runner sets REDIS_DEPLOYMENT: only there is Redis disposable, so only there may
+// the suite write and delete the empty key "". Against your own Redis these rows are skipped.
+const DISPOSABLE = Boolean(process.env.REDIS_DEPLOYMENT);
 
-function makeOutFlow(command, topic, obj) {
+// R6: a missing topic is not rejected; ioredis sends the empty key, a valid Redis key.
+// Pinned behavior. Completion (not Catch) proves no error. Both rows write the key "".
+const EMPTY_KEY_ROWS = [
+  {
+    id: "missing-topic-omitted",
+    command: "rpush",
+    nodeTopic: () => undefined,
+    msgs: () => [{ payload: "x" }],
+    verify: async (c) => assert.ok((await c.lrange("", 0, -1)).includes("x")),
+  },
+  {
+    id: "missing-topic-null",
+    command: "rpush",
+    nodeTopic: () => undefined,
+    msgs: () => [{ payload: "y", topic: null }],
+    verify: async (c) => assert.ok((await c.lrange("", 0, -1)).includes("y")),
+  },
+];
+
+// Row: id, command, obj, msgs(k) (sent in order), optional nodeTopic(k) (default k), seed(c, k),
+// verify(c, k) after completion, or error (regex on the Catch message) instead of verify.
+const ROWS = [
+  {
+    id: "rpush",
+    command: "rpush",
+    msgs: () => [{ payload: "item1" }],
+    verify: async (c, k) => eq(await c.lrange(k, 0, -1), ["item1"]),
+  },
+  {
+    id: "rpush-seq",
+    command: "rpush",
+    msgs: () => [{ payload: "first" }, { payload: "second" }, { payload: "third" }],
+    verify: async (c, k) => eq(await c.lrange(k, 0, -1), ["first", "second", "third"]),
+  },
+  {
+    id: "rpush-topic-override",
+    command: "rpush",
+    nodeTopic: (k) => k + ":default",
+    msgs: (k) => [{ topic: k + ":override", payload: "overridden" }],
+    verify: async (c, k) => {
+      eq(await c.lrange(k + ":override", 0, -1), ["overridden"]);
+      eq(await c.lrange(k + ":default", 0, -1), []);
+    },
+  },
+  {
+    id: "lpush",
+    command: "lpush",
+    msgs: () => [{ payload: "first" }, { payload: "second" }],
+    verify: async (c, k) => eq(await c.lrange(k, 0, -1), ["second", "first"]),
+  },
+  {
+    id: "rpushx-exists",
+    command: "rpushx",
+    seed: (c, k) => c.rpush(k, "seed"),
+    msgs: () => [{ payload: "appended" }],
+    verify: async (c, k) => eq(await c.lrange(k, 0, -1), ["seed", "appended"]),
+  },
+  {
+    id: "rpushx-none",
+    command: "rpushx",
+    msgs: () => [{ payload: "ignored" }],
+    verify: async (c, k) => assert.equal(await c.exists(k), 0),
+  },
+  {
+    id: "lpushx-exists",
+    command: "lpushx",
+    seed: (c, k) => c.rpush(k, "seed"),
+    msgs: () => [{ payload: "prepended" }],
+    verify: async (c, k) => eq(await c.lrange(k, 0, -1), ["prepended", "seed"]),
+  },
+  {
+    id: "lpushx-none",
+    command: "lpushx",
+    msgs: () => [{ payload: "ignored" }],
+    verify: async (c, k) => assert.equal(await c.exists(k), 0),
+  },
+  ...(DISPOSABLE ? EMPTY_KEY_ROWS : []),
+  ...JSON_ROWS.map((r) => ({
+    id: r.command + "-json",
+    command: r.command,
+    obj: true,
+    msgs: () => [{ payload: r.payload }],
+    verify: async (c, k) => {
+      const items = await r.read(c, k);
+      assert.equal(items.length, 1);
+      eq(JSON.parse(items[0]), r.expect);
+    },
+  })),
+  {
+    id: "xadd-obj",
+    command: "xadd",
+    obj: true,
+    msgs: () => [{ payload: { temperature: "22", unit: "C" } }],
+    verify: async (c, k) => {
+      const entries = await c.xrange(k, "-", "+");
+      assert.equal(entries.length, 1);
+      eq(entries[0][1], ["temperature", "22", "unit", "C"]);
+    },
+  },
+  {
+    id: "xadd-primitive",
+    command: "xadd",
+    msgs: () => [{ payload: "sensor-reading" }],
+    verify: async (c, k) => eq((await c.xrange(k, "-", "+"))[0][1], ["value", "sensor-reading"]),
+  },
+  {
+    id: "xadd-array",
+    command: "xadd",
+    msgs: () => [{ payload: ["city", "Auckland", "country", "NZ"] }],
+    verify: async (c, k) =>
+      eq((await c.xrange(k, "-", "+"))[0][1], ["city", "Auckland", "country", "NZ"]),
+  },
+  {
+    id: "xadd-multi",
+    command: "xadd",
+    obj: true,
+    msgs: () => [{ payload: { seq: "1" } }, { payload: { seq: "2" } }, { payload: { seq: "3" } }],
+    verify: async (c, k) => assert.equal(await c.xlen(k), 3),
+  },
+  {
+    // R5: an object payload with many fields is flattened in linear time and keeps its order.
+    id: "xadd-wide",
+    command: "xadd",
+    msgs: () => [{ payload: WIDE }],
+    verify: async (c, k) => {
+      const fields = (await c.xrange(k, "-", "+"))[0][1];
+      assert.equal(fields.length, 10_000);
+      eq(fields.slice(0, 4), ["f0", "v0", "f1", "v1"]);
+      eq(fields.slice(-2), ["f4999", "v4999"]);
+    },
+  },
+  {
+    id: "zadd-obj",
+    command: "zadd",
+    msgs: () => [{ payload: { score: 42, member: "job-a" } }],
+    verify: async (c, k) => assert.equal(await c.zscore(k, "job-a"), "42"),
+  },
+  {
+    id: "zadd-array",
+    command: "zadd",
+    msgs: () => [{ payload: [10, "alpha", 20, "beta"] }],
+    verify: async (c, k) =>
+      eq(await c.zrange(k, 0, -1, "WITHSCORES"), ["alpha", "10", "beta", "20"]),
+  },
+  {
+    id: "zadd-update",
+    command: "zadd",
+    msgs: () => [
+      { payload: { score: 1, member: "item" } },
+      { payload: { score: 99, member: "item" } },
+    ],
+    verify: async (c, k) => assert.equal(await c.zscore(k, "item"), "99"),
+  },
+  // Errors reach a Catch node.
+  {
+    id: "err-empty-topic",
+    command: "rpush",
+    nodeTopic: () => "",
+    msgs: () => [{ topic: "", payload: "should-fail" }],
+    error: /Missing topic/,
+  },
+  {
+    id: "err-zadd-string",
+    command: "zadd",
+    msgs: () => [{ payload: "invalid-payload" }],
+    error: /zadd requires payload/,
+  },
+  {
+    id: "err-wrongtype",
+    command: "rpush",
+    seed: (c, k) => c.set(k, "i-am-a-string"),
+    msgs: () => [{ payload: "item" }],
+    error: /WRONGTYPE/,
+  },
+];
+
+function chain(row) {
+  const k = P + row.id;
+  const topic = row.nodeTopic ? row.nodeTopic(k) : k;
+  const msgs = row.msgs(k).map((m, i) => ({ ...m, n: i + 1 }));
+  const id = row.id;
   return [
-    CONFIG,
+    inject("inj-" + id, undefined, ["src-" + id]),
     {
-      id: "out",
+      id: "src-" + id,
+      type: "function",
+      outputs: 1,
+      func: `return [${JSON.stringify(msgs)}];`,
+      wires: [["out-" + id]],
+    },
+    {
+      id: "out-" + id,
       type: "redis-out",
       server: "config1",
-      command,
+      command: row.command,
       topic,
-      obj,
+      obj: Boolean(row.obj),
       wires: [],
     },
+    complete("cmp-" + id, ["out-" + id], ["done-" + id]),
+    debugN("done-" + id),
+    catchNode("catch-" + id, ["out-" + id], ["err-" + id]),
+    debug("err-" + id),
   ];
 }
 
+// Waits for the row's last completion (n == message count) or its Catch record.
+function finished(nr, row) {
+  const count = row.msgs(P + row.id).length;
+  const kind = row.error ? "err-" : "done-";
+  return nr.waitFor("debug", (d) => d.id === kind + row.id && (row.error || d.msg === count));
+}
+
 describe("redis-out node", () => {
-  beforeEach(function (t, done) {
-    helper.startServer(done);
-  });
-
-  afterEach((t, done) => {
-    helper.unload().then(() => helper.stopServer(() => cleanupKeys("test:out:*", done)));
-  });
-
-  // ── rpush ──────────────────────────────────────────────────────────────
-
-  it(
-    "rpush — appends string payload to the right of the list",
-    { timeout: 8000 },
-    function (t, done) {
-      helper.load(redisNode, makeOutFlow("rpush", "test:out:rpush", false), function () {
-        const out = helper.getNode("out");
-        const c = direct();
-
-        out.receive({ payload: "item1" });
-
-        setTimeout(() => {
-          c.lrange("test:out:rpush", 0, -1)
-            .then((items) => {
-              c.disconnect();
-              try {
-                items.should.eql(["item1"]);
-                done();
-              } catch (e) {
-                done(e);
-              }
-            })
-            .catch((e) => {
-              c.disconnect();
-              done(e);
-            });
-        }, 200);
-      });
-    }
-  );
-
-  it(
-    "rpush — serializes object to JSON string when obj is true",
-    { timeout: 8000 },
-    function (t, done) {
-      helper.load(redisNode, makeOutFlow("rpush", "test:out:rpush:json", true), function () {
-        const out = helper.getNode("out");
-        const c = direct();
-
-        out.receive({ payload: { a: 1 } });
-
-        setTimeout(() => {
-          c.lrange("test:out:rpush:json", 0, -1)
-            .then((items) => {
-              c.disconnect();
-              try {
-                items.length.should.equal(1);
-                JSON.parse(items[0]).should.deepEqual({ a: 1 });
-                done();
-              } catch (e) {
-                done(e);
-              }
-            })
-            .catch((e) => {
-              c.disconnect();
-              done(e);
-            });
-        }, 200);
-      });
-    }
-  );
-
-  it("rpush — msg.topic overrides the node topic", { timeout: 8000 }, function (t, done) {
-    helper.load(redisNode, makeOutFlow("rpush", "test:out:rpush:default", false), function () {
-      const out = helper.getNode("out");
-      const c = direct();
-
-      out.receive({ topic: "test:out:rpush:override", payload: "overridden" });
-
-      setTimeout(() => {
-        Promise.all([
-          c.lrange("test:out:rpush:override", 0, -1),
-          c.lrange("test:out:rpush:default", 0, -1),
-        ])
-          .then(([ovr, def]) => {
-            c.disconnect();
-            try {
-              ovr.should.eql(["overridden"]);
-              def.should.eql([]);
-              done();
-            } catch (e) {
-              done(e);
-            }
-          })
-          .catch((e) => {
-            c.disconnect();
-            done(e);
-          });
-      }, 200);
-    });
-  });
-
-  it(
-    "rpush — appends multiple sequential messages in order",
-    { timeout: 8000 },
-    function (t, done) {
-      helper.load(redisNode, makeOutFlow("rpush", "test:out:rpush:seq", false), function () {
-        const out = helper.getNode("out");
-        const c = direct();
-
-        out.receive({ payload: "first" });
-        out.receive({ payload: "second" });
-        out.receive({ payload: "third" });
-
-        setTimeout(() => {
-          c.lrange("test:out:rpush:seq", 0, -1)
-            .then((items) => {
-              c.disconnect();
-              try {
-                items.should.eql(["first", "second", "third"]);
-                done();
-              } catch (e) {
-                done(e);
-              }
-            })
-            .catch((e) => {
-              c.disconnect();
-              done(e);
-            });
-        }, 300);
-      });
-    }
-  );
-
-  // ── lpush ──────────────────────────────────────────────────────────────
-
-  it(
-    "lpush — prepends string payload to the left of the list",
-    { timeout: 8000 },
-    function (t, done) {
-      helper.load(redisNode, makeOutFlow("lpush", "test:out:lpush", false), function () {
-        const out = helper.getNode("out");
-        const c = direct();
-
-        out.receive({ payload: "first" });
-        setTimeout(() => out.receive({ payload: "second" }), 50);
-
-        setTimeout(() => {
-          c.lrange("test:out:lpush", 0, -1)
-            .then((items) => {
-              c.disconnect();
-              try {
-                // lpush prepends; second push goes to head
-                items[0].should.equal("second");
-                items[1].should.equal("first");
-                done();
-              } catch (e) {
-                done(e);
-              }
-            })
-            .catch((e) => {
-              c.disconnect();
-              done(e);
-            });
-        }, 300);
-      });
-    }
-  );
-
-  it("lpush — serializes object to JSON when obj is true", { timeout: 8000 }, function (t, done) {
-    helper.load(redisNode, makeOutFlow("lpush", "test:out:lpush:json", true), function () {
-      const out = helper.getNode("out");
-      const c = direct();
-
-      out.receive({ payload: { flag: true } });
-
-      setTimeout(() => {
-        c.lrange("test:out:lpush:json", 0, -1)
-          .then((items) => {
-            c.disconnect();
-            try {
-              JSON.parse(items[0]).should.deepEqual({ flag: true });
-              done();
-            } catch (e) {
-              done(e);
-            }
-          })
-          .catch((e) => {
-            c.disconnect();
-            done(e);
-          });
-      }, 200);
-    });
-  });
-
-  // ── rpushx ─────────────────────────────────────────────────────────────
-
-  it("rpushx — appends to existing list", { timeout: 8000 }, function (t, done) {
-    helper.load(redisNode, makeOutFlow("rpushx", "test:out:rpushx:exists", false), function () {
-      const out = helper.getNode("out");
-      const c = direct();
-
-      c.rpush("test:out:rpushx:exists", "seed")
-        .then(() => {
-          out.receive({ payload: "appended" });
-          return new Promise((res) => setTimeout(res, 200));
-        })
-        .then(() => c.lrange("test:out:rpushx:exists", 0, -1))
-        .then((items) => {
-          c.disconnect();
-          try {
-            items.should.eql(["seed", "appended"]);
-            done();
-          } catch (e) {
-            done(e);
-          }
-        })
-        .catch((e) => {
-          c.disconnect();
-          done(e);
-        });
-    });
-  });
-
-  it("rpushx — does not create key when it does not exist", { timeout: 8000 }, function (t, done) {
-    helper.load(redisNode, makeOutFlow("rpushx", "test:out:rpushx:none", false), function () {
-      const out = helper.getNode("out");
-      const c = direct();
-
-      out.receive({ payload: "ignored" });
-
-      setTimeout(() => {
-        c.exists("test:out:rpushx:none")
-          .then((n) => {
-            c.disconnect();
-            try {
-              n.should.equal(0);
-              done();
-            } catch (e) {
-              done(e);
-            }
-          })
-          .catch((e) => {
-            c.disconnect();
-            done(e);
-          });
-      }, 200);
-    });
-  });
-
-  // ── lpushx ─────────────────────────────────────────────────────────────
-
-  it("lpushx — prepends to existing list", { timeout: 8000 }, function (t, done) {
-    helper.load(redisNode, makeOutFlow("lpushx", "test:out:lpushx:exists", false), function () {
-      const out = helper.getNode("out");
-      const c = direct();
-
-      c.rpush("test:out:lpushx:exists", "seed")
-        .then(() => {
-          out.receive({ payload: "prepended" });
-          return new Promise((res) => setTimeout(res, 200));
-        })
-        .then(() => c.lrange("test:out:lpushx:exists", 0, -1))
-        .then((items) => {
-          c.disconnect();
-          try {
-            items[0].should.equal("prepended");
-            items[1].should.equal("seed");
-            done();
-          } catch (e) {
-            done(e);
-          }
-        })
-        .catch((e) => {
-          c.disconnect();
-          done(e);
-        });
-    });
-  });
-
-  it("lpushx — does not create key when it does not exist", { timeout: 8000 }, function (t, done) {
-    helper.load(redisNode, makeOutFlow("lpushx", "test:out:lpushx:none", false), function () {
-      const out = helper.getNode("out");
-      const c = direct();
-
-      out.receive({ payload: "ignored" });
-
-      setTimeout(() => {
-        c.exists("test:out:lpushx:none")
-          .then((n) => {
-            c.disconnect();
-            try {
-              n.should.equal(0);
-              done();
-            } catch (e) {
-              done(e);
-            }
-          })
-          .catch((e) => {
-            c.disconnect();
-            done(e);
-          });
-      }, 200);
-    });
-  });
-
-  // ── publish ────────────────────────────────────────────────────────────
-
-  it("publish — delivers plain string to subscriber", { timeout: 8000 }, function (t, done) {
-    helper.load(redisNode, makeOutFlow("publish", "test:out:publish:ch", false), function () {
-      const out = helper.getNode("out");
-      const c = direct();
-
-      c.subscribe("test:out:publish:ch");
-      c.on("message", function (channel, message) {
-        c.disconnect();
-        try {
-          channel.should.equal("test:out:publish:ch");
-          message.should.equal("ping");
-          done();
-        } catch (e) {
-          done(e);
-        }
-      });
-
-      triggerWhenReady(
-        waitForSubscription(c, "test:out:publish:ch"),
-        () => out.receive({ payload: "ping" }),
-        done
-      );
-    });
-  });
-
-  it("publish — serializes object to JSON when obj is true", { timeout: 8000 }, function (t, done) {
-    helper.load(redisNode, makeOutFlow("publish", "test:out:publish:json", true), function () {
-      const out = helper.getNode("out");
-      const c = direct();
-
-      c.subscribe("test:out:publish:json");
-      c.on("message", function (channel, message) {
-        c.disconnect();
-        try {
-          JSON.parse(message).should.deepEqual({ hello: "world" });
-          done();
-        } catch (e) {
-          done(e);
-        }
-      });
-
-      triggerWhenReady(
-        waitForSubscription(c, "test:out:publish:json"),
-        () => out.receive({ payload: { hello: "world" } }),
-        done
-      );
-    });
-  });
-
-  it("publish — msg.topic overrides the node topic", { timeout: 8000 }, function (t, done) {
-    helper.load(redisNode, makeOutFlow("publish", "test:out:publish:default", false), function () {
-      const out = helper.getNode("out");
-      const c = direct();
-
-      c.subscribe("test:out:publish:override");
-      c.on("message", function (channel, message) {
-        c.disconnect();
-        try {
-          channel.should.equal("test:out:publish:override");
-          message.should.equal("routed");
-          done();
-        } catch (e) {
-          done(e);
-        }
-      });
-
-      triggerWhenReady(
-        waitForSubscription(c, "test:out:publish:override"),
-        () => out.receive({ topic: "test:out:publish:override", payload: "routed" }),
-        done
-      );
-    });
-  });
-
-  // ── xadd ───────────────────────────────────────────────────────────────
-
-  it(
-    "xadd — appends object payload as stream field-value pairs",
-    { timeout: 8000 },
-    function (t, done) {
-      helper.load(redisNode, makeOutFlow("xadd", "test:out:xadd:obj", true), function () {
-        const out = helper.getNode("out");
-        const c = direct();
-
-        out.receive({ payload: { temperature: "22", unit: "C" } });
-
-        setTimeout(() => {
-          c.xrange("test:out:xadd:obj", "-", "+")
-            .then((entries) => {
-              c.disconnect();
-              try {
-                entries.length.should.equal(1);
-                const fields = entries[0][1]; // flat [field, val, ...]
-                const ti = fields.indexOf("temperature");
-                fields[ti + 1].should.equal("22");
-                const ui = fields.indexOf("unit");
-                fields[ui + 1].should.equal("C");
-                done();
-              } catch (e) {
-                done(e);
-              }
-            })
-            .catch((e) => {
-              c.disconnect();
-              done(e);
-            });
-        }, 300);
-      });
-    }
-  );
-
-  it("xadd — wraps primitive payload in a 'value' field", { timeout: 8000 }, function (t, done) {
-    helper.load(redisNode, makeOutFlow("xadd", "test:out:xadd:str", false), function () {
-      const out = helper.getNode("out");
-      const c = direct();
-
-      out.receive({ payload: "sensor-reading" });
-
-      setTimeout(() => {
-        c.xrange("test:out:xadd:str", "-", "+")
-          .then((entries) => {
-            c.disconnect();
-            try {
-              entries.length.should.equal(1);
-              const fields = entries[0][1];
-              fields[0].should.equal("value");
-              fields[1].should.equal("sensor-reading");
-              done();
-            } catch (e) {
-              done(e);
-            }
-          })
-          .catch((e) => {
-            c.disconnect();
-            done(e);
-          });
-      }, 300);
-    });
-  });
-
-  it("xadd — uses flat array payload as field-value args", { timeout: 8000 }, function (t, done) {
-    helper.load(redisNode, makeOutFlow("xadd", "test:out:xadd:arr", false), function () {
-      const out = helper.getNode("out");
-      const c = direct();
-
-      out.receive({ payload: ["city", "Auckland", "country", "NZ"] });
-
-      setTimeout(() => {
-        c.xrange("test:out:xadd:arr", "-", "+")
-          .then((entries) => {
-            c.disconnect();
-            try {
-              entries.length.should.equal(1);
-              const fields = entries[0][1];
-              const ci = fields.indexOf("city");
-              fields[ci + 1].should.equal("Auckland");
-              const nzi = fields.indexOf("country");
-              fields[nzi + 1].should.equal("NZ");
-              done();
-            } catch (e) {
-              done(e);
-            }
-          })
-          .catch((e) => {
-            c.disconnect();
-            done(e);
-          });
-      }, 300);
-    });
-  });
-
-  it(
-    "xadd — multiple messages each become separate stream entries",
-    { timeout: 8000 },
-    function (t, done) {
-      helper.load(redisNode, makeOutFlow("xadd", "test:out:xadd:multi", true), function () {
-        const out = helper.getNode("out");
-        const c = direct();
-
-        out.receive({ payload: { seq: "1" } });
-        out.receive({ payload: { seq: "2" } });
-        out.receive({ payload: { seq: "3" } });
-
-        setTimeout(() => {
-          c.xlen("test:out:xadd:multi")
-            .then((len) => {
-              c.disconnect();
-              try {
-                len.should.equal(3);
-                done();
-              } catch (e) {
-                done(e);
-              }
-            })
-            .catch((e) => {
-              c.disconnect();
-              done(e);
-            });
-        }, 300);
-      });
-    }
-  );
-
-  // ── zadd ───────────────────────────────────────────────────────────────
-
-  it(
-    "zadd — adds member with score from {score, member} object",
-    { timeout: 8000 },
-    function (t, done) {
-      helper.load(redisNode, makeOutFlow("zadd", "test:out:zadd:obj", false), function () {
-        const out = helper.getNode("out");
-        const c = direct();
-
-        out.receive({ payload: { score: 42, member: "job-a" } });
-
-        setTimeout(() => {
-          c.zscore("test:out:zadd:obj", "job-a")
-            .then((score) => {
-              c.disconnect();
-              try {
-                parseFloat(score).should.equal(42);
-                done();
-              } catch (e) {
-                done(e);
-              }
-            })
-            .catch((e) => {
-              c.disconnect();
-              done(e);
-            });
-        }, 200);
-      });
-    }
-  );
-
-  it(
-    "zadd — adds multiple members from flat [score, member, ...] array",
-    { timeout: 8000 },
-    function (t, done) {
-      helper.load(redisNode, makeOutFlow("zadd", "test:out:zadd:arr", false), function () {
-        const out = helper.getNode("out");
-        const c = direct();
-
-        out.receive({ payload: [10, "alpha", 20, "beta"] });
-
-        setTimeout(() => {
-          Promise.all([
-            c.zscore("test:out:zadd:arr", "alpha"),
-            c.zscore("test:out:zadd:arr", "beta"),
-          ])
-            .then(([s1, s2]) => {
-              c.disconnect();
-              try {
-                parseFloat(s1).should.equal(10);
-                parseFloat(s2).should.equal(20);
-                done();
-              } catch (e) {
-                done(e);
-              }
-            })
-            .catch((e) => {
-              c.disconnect();
-              done(e);
-            });
-        }, 200);
-      });
-    }
-  );
-
-  it(
-    "zadd — serializes object member to JSON string when obj is true",
-    { timeout: 8000 },
-    function (t, done) {
-      helper.load(redisNode, makeOutFlow("zadd", "test:out:zadd:json", true), function () {
-        const out = helper.getNode("out");
-        const c = direct();
-        const member = { id: 99, name: "task" };
-
-        out.receive({ payload: { score: 5, member } });
-
-        setTimeout(() => {
-          c.zrange("test:out:zadd:json", 0, -1)
-            .then((members) => {
-              c.disconnect();
-              try {
-                members.length.should.equal(1);
-                JSON.parse(members[0]).should.deepEqual(member);
-                done();
-              } catch (e) {
-                done(e);
-              }
-            })
-            .catch((e) => {
-              c.disconnect();
-              done(e);
-            });
-        }, 200);
-      });
-    }
-  );
-
-  it("zadd — updates score when same member is added twice", { timeout: 8000 }, function (t, done) {
-    helper.load(redisNode, makeOutFlow("zadd", "test:out:zadd:update", false), function () {
-      const out = helper.getNode("out");
-      const c = direct();
-
-      out.receive({ payload: { score: 1, member: "item" } });
-      setTimeout(() => out.receive({ payload: { score: 99, member: "item" } }), 50);
-
-      setTimeout(() => {
-        c.zscore("test:out:zadd:update", "item")
-          .then((score) => {
-            c.disconnect();
-            try {
-              parseFloat(score).should.equal(99);
-              done();
-            } catch (e) {
-              done(e);
-            }
-          })
-          .catch((e) => {
-            c.disconnect();
-            done(e);
-          });
-      }, 300);
-    });
-  });
-
-  // ── error handling ─────────────────────────────────────────────────────
-
-  it(
-    "calls node.error when both msg.topic and node topic are empty",
-    { timeout: 8000 },
-    function (t, done) {
-      helper.load(redisNode, makeOutFlow("rpush", "", false), function () {
-        const out = helper.getNode("out");
-
-        out.receive({ topic: "", payload: "should-fail" });
-
-        setTimeout(() => {
-          try {
-            out.error.callCount.should.be.above(0);
-            done();
-          } catch (e) {
-            done(e);
-          }
-        }, 200);
-      });
-    }
-  );
-
-  it(
-    "zadd — calls node.error when payload is a plain string",
-    { timeout: 8000 },
-    function (t, done) {
-      helper.load(redisNode, makeOutFlow("zadd", "test:out:zadd:err", false), function () {
-        const out = helper.getNode("out");
-
-        out.receive({ payload: "invalid-payload" });
-
-        setTimeout(() => {
-          try {
-            out.error.callCount.should.be.above(0);
-            done();
-          } catch (e) {
-            done(e);
-          }
-        }, 200);
-      });
-    }
-  );
-
-  // ── connection isolation ───────────────────────────────────────────────
-  // Historical bug (fixed): redis-out pooled its client keyed by the config node's
-  // *display name* (`this.server.name`), which defaults to "Local" and is user-editable.
-  // Two configs with different ids but the same name silently shared one client, so a
-  // redis-out node pointed at one DB could end up writing to another. The invariant this
-  // test protects: the pool is keyed by the config-node id (`n.server`), which is unique
-  // and immutable regardless of display name.
-  it(
-    "routes a redis-out node to its own config's DB even when both configs share the default name 'Local'",
-    { timeout: 8000 },
-    async function () {
-      const key = "test:out:conntest:samename";
-      const flow = [
-        redisConfigNode("cfg-out-samename-db0", "Local", { db: 0 }),
-        redisConfigNode("cfg-out-samename-db1", "Local", { db: 1 }),
-        {
-          id: "out-samename-db0",
-          type: "redis-out",
-          server: "cfg-out-samename-db0",
-          command: "rpush",
-          topic: key,
-          obj: false,
-          wires: [],
-        },
-        {
-          id: "out-samename-db1",
-          type: "redis-out",
-          server: "cfg-out-samename-db1",
-          command: "rpush",
-          topic: key,
-          obj: false,
-          wires: [],
-        },
-      ];
-
-      await helper.load(redisNode, flow);
-      const outDb1 = helper.getNode("out-samename-db1");
-      const probe0 = directRedis({ db: 0 });
-      const probe1 = directRedis({ db: 1 });
-
-      outDb1.receive({ payload: "valueB" });
-
-      let inDb0, inDb1;
+  let nr;
+  let client;
+  const results = new Map();
+
+  before(
+    async () => {
+      nr = await startNodeRed();
       try {
-        inDb1 = await waitForListValue(probe1, key);
-        inDb0 = await probe0.lrange(key, 0, -1);
-      } finally {
-        await Promise.all([probe0.del(key), probe1.del(key)]);
-        probe0.disconnect();
-        probe1.disconnect();
+        client = directRedis({ commandTimeout: 10_000 });
+        const stale = await client.keys(P + "*");
+        const doomed = [...(DISPOSABLE ? [""] : []), ...stale];
+        if (doomed.length > 0) {
+          await client.del(...doomed);
+        }
+        for (const row of ROWS) {
+          await row.seed?.(client, P + row.id);
+        }
+        await nr.deploy([CONFIG, ...flow(...ROWS.map(chain))]);
+        for (const row of ROWS) {
+          await nr.inject("inj-" + row.id);
+        }
+        for (const row of ROWS) {
+          results.set(row.id, await finished(nr, row));
+        }
+      } catch (err) {
+        client?.disconnect();
+        await nr.stop();
+        throw err;
       }
-
-      inDb1.should.eql(
-        ["valueB"],
-        "redis-out node pointed at db 1 should write to db 1 (got db1=" +
-          JSON.stringify(inDb1) +
-          ", db0=" +
-          JSON.stringify(inDb0) +
-          "). If the value landed in db 0, the two default-named " +
-          "'Local' configs are sharing one pooled connection."
-      );
-    }
+    },
+    { timeout: 60_000 }
   );
 
-  it(
-    "rpush — calls node.error when the Redis write fails (WRONGTYPE)",
-    { timeout: 8000 },
-    async function () {
-      await helper.load(redisNode, makeOutFlow("rpush", "test:out:err:wrongtype", false));
-      const out = helper.getNode("out");
-      const c = direct();
-
-      let unhandled = null;
-      const onUnhandled = (reason) => {
-        unhandled = reason;
-      };
-      process.on("unhandledRejection", onUnhandled);
-
+  after(async () => {
+    try {
+      const keys = await client.keys(P + "*");
+      const doomed = [...(DISPOSABLE ? [""] : []), ...keys];
+      if (doomed.length > 0) {
+        await client.del(...doomed);
+      }
+    } finally {
       try {
-        // Seed a STRING at the key so RPUSH fails with WRONGTYPE.
-        await c.set("test:out:err:wrongtype", "i-am-a-string");
-        const errored = new Promise((resolve) => out.once("call:error", resolve));
-        out.receive({ payload: "item" });
-        await errored;
-        // The write is awaited inside the node's own handler, so any rejection is caught
-        // synchronously there — an unhandledRejection would only appear if a stray
-        // fire-and-forget promise existed elsewhere. One extra tick after the observed
-        // node.error() call gives Node's unhandledRejection detection room to fire before
-        // we assert its absence; this is not a substitute for waiting on call:error above.
-        await new Promise((resolve) => setImmediate(resolve));
-
-        out.error.callCount.should.be.above(0);
-        String(out.error.firstCall.args[0]).should.match(/WRONGTYPE/);
-        (unhandled === null).should.be.true();
+        client.disconnect();
       } finally {
-        process.removeListener("unhandledRejection", onUnhandled);
-        c.disconnect();
+        await nr.stop();
       }
     }
-  );
+  });
 
-  // R5: an object payload with many fields is flattened in linear time and keeps its order.
-  it(
-    "xadd — flattens an object payload with many fields into one entry",
-    { timeout: 8000 },
-    async function () {
-      const key = "test:out:xadd:wide";
-      const FIELDS = 5000;
-      const wide = {};
-      for (let i = 0; i < FIELDS; i++) {
-        wide["f" + i] = "v" + i;
+  for (const row of ROWS) {
+    it(row.id, async () => {
+      const k = P + row.id;
+      if (row.error) {
+        assert.match(results.get(row.id).data.msg.error.message, row.error);
+      } else {
+        await row.verify(client, k);
       }
-      await helper.load(redisNode, makeOutFlow("xadd", key, false));
-      const out = helper.getNode("out");
-      const c = direct();
-      try {
-        await c.del(key);
-        out.receive({ payload: wide });
-        const [[, entries]] = await c.xread("BLOCK", 3000, "STREAMS", key, "0");
-        const [, fields] = entries[0];
-        fields.length.should.equal(FIELDS * 2);
-        fields.slice(0, 4).should.eql(["f0", "v0", "f1", "v1"]);
-        fields.slice(-2).should.eql(["f" + (FIELDS - 1), "v" + (FIELDS - 1)]);
-      } finally {
-        await c.del(key);
-        c.disconnect();
-      }
-    }
-  );
+    });
+  }
 
-  // R6: a missing topic is not rejected; ioredis sends the empty key, a valid Redis key.
-  [
-    { label: "omitted", msg: { payload: "x" } },
-    { label: "null", msg: { payload: "x", topic: null } },
-  ].forEach(function ({ label, msg }) {
-    it(
-      "rpush — msg.topic " + label + " with no node topic writes to the empty key",
+  it("publish delivers a plain string, JSON for obj:true, and honors msg.topic", async () => {
+    const pub = [
+      { id: "pub-plain", obj: false, msgs: () => [{ payload: "ping" }], want: "ping" },
       {
-        timeout: 8000,
+        id: "pub-json",
+        obj: true,
+        msgs: () => [{ payload: { hello: "world" } }],
+        want: '{"hello":"world"}',
       },
-      async function () {
-        await helper.load(redisNode, makeOutFlow("rpush", undefined, false));
-        const out = helper.getNode("out");
-        const c = direct();
-        try {
-          await c.del("");
-          out.receive(Object.assign({}, msg));
-          const reply = await c.blpop("", 3);
-          reply.should.eql(["", "x"]);
-          out.error.callCount.should.equal(0);
-        } finally {
-          await c.del("");
-          c.disconnect();
+      {
+        id: "pub-override",
+        obj: false,
+        nodeTopic: (k) => k + ":default",
+        msgs: (k) => [{ topic: k, payload: "routed" }],
+        want: "routed",
+      },
+    ].map((r) => ({ ...r, command: "publish" }));
+    const sub = directRedis({ commandTimeout: 10_000 });
+    try {
+      // subscribe() resolves on the SUBSCRIBE reply: the publish below cannot be missed.
+      await sub.subscribe(...pub.map((r) => P + r.id));
+      const messages = on(sub, "message", { signal: AbortSignal.timeout(15_000) });
+      await nr.deploy([CONFIG, ...flow(...pub.map(chain))]);
+      for (const r of pub) {
+        await nr.inject("inj-" + r.id);
+      }
+      const got = new Map();
+      for await (const [channel, message] of messages) {
+        got.set(channel, message);
+        if (got.size === pub.length) {
+          break;
         }
       }
-    );
+      for (const r of pub) {
+        assert.equal(got.get(P + r.id), r.want, r.id);
+      }
+    } finally {
+      sub.disconnect();
+    }
+  });
+  // Close while the connection is not ready (unreachable server, client still retrying): the
+  // node must release it without queuing QUIT, and the redeploy must finish.
+  // A peer that accepts TCP and never answers the handshake keeps the client "connecting".
+  it("a redeploy closes a redis-out whose connection is not ready", async () => {
+    const commands = [];
+    const sockets = new Set();
+    const closed = new Set();
+    const server = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.on("error", () => {});
+      socket.on("close", () => closed.add(socket));
+      onCommands(socket, (words) => commands.push(words[0]));
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    try {
+      const down = redisConfigNode("cfg-down", "Down", {
+        host: "127.0.0.1",
+        port: server.address().port,
+        connectTimeout: 60_000,
+      });
+      const out = { id: "out-down", type: "redis-out", server: "cfg-down", command: "rpush" };
+      // The iterator exists before the deploy, so the connection cannot be missed.
+      const connections = on(server, "connection", { signal: AbortSignal.timeout(10_000) });
+      await nr.deploy([down, ...flow({ ...out, topic: P + "down", obj: false, wires: [] })]);
+      let socket;
+      for await (const [s] of connections) {
+        socket = s;
+        break;
+      }
+      await nr.deploy([CONFIG]);
+      // The node must end the stalled connection itself, without queuing QUIT.
+      if (!closed.has(socket)) {
+        await once(socket, "close", { signal: AbortSignal.timeout(10_000) });
+      }
+      assert.ok(!commands.includes("quit"), `no QUIT on a not-ready connection: ${commands}`);
+    } finally {
+      for (const socket of sockets) {
+        socket.destroy();
+      }
+      server.close();
+    }
   });
 });
