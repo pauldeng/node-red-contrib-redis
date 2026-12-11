@@ -176,10 +176,19 @@ async function setSelectValue(page, selector, value) {
 }
 
 // About 150 ms after an edit tray opens, Node-RED focuses the first focusable element of the
-// tray body. fill() focuses a field and then sends keys in a separate step, so that late focus
-// can take the keys. Call this right after a tray opens, before the test types into it.
+// tray body (showTray: body.find(":focusable:first")). fill() focuses a field and then sends
+// keys in a separate step, so that late focus can take the keys. Call this right after a tray
+// opens, before the test types into it. It waits until that same element has the focus.
 async function waitForEditTray(page) {
-  await expect(page.locator(".red-ui-tray-body :focus")).toHaveCount(1);
+  const tabs = page.locator(".red-ui-tray-body").last().locator(".red-ui-tabs");
+  await tabs.first().waitFor({ state: "attached" });
+  await page.evaluate(() => {
+    $(".red-ui-tray-body").last().find(":focusable:first").attr("data-test-autofocus", "");
+  });
+  const target = page.locator("[data-test-autofocus]");
+  await expect(target).toHaveCount(1);
+  await expect(target).toBeFocused();
+  await page.evaluate(() => $("[data-test-autofocus]").removeAttr("data-test-autofocus"));
 }
 
 // Expect: the field has the value before the change event, so a lost key fails here.
