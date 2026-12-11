@@ -50,7 +50,7 @@ CI runs `npm run check:async-style` with no arguments. The default scan covers `
 
 The cases for the stalled-peer deadline and the stalled-QUIT proxy are in `test/redis_status_slow_spec.js`. This spec runs in `npm test`. It is not in `CI_SPECS`.
 
-`valkey-cluster-auth`, `valkey-sentinel-auth`, `valkey-auth`, `single-unix` and `memorydb` run locally only. The tier run fails if a listed spec file does not exist. The list selects the specs. Skips inside tests do not select them. To run one deployment, use `npm run test:ci -- single-noauth`.
+`valkey-cluster-auth`, `valkey-sentinel-auth`, `valkey-auth`, `single-unix` and `memorydb` run locally only. The tier run fails if a listed spec file does not exist. The list selects the specs. Inside a CI spec, a slow case can skip in the CI tier with `LOCAL_TIER_ONLY` from `test/helpers/deployment.js`. Two cases use it. They wait out the 10 s Lua reload deadline and a `redis-in` idle timeout. To run one deployment, use `npm run test:ci -- single-noauth`.
 
 ## Runtime coverage gate and measured record
 
@@ -81,9 +81,9 @@ Uncovered runtime lines (all local deployments merged, 2026-12-11). Each entry h
 Test time for each deployment (2026-12-11):
 
 - **Local `npm test`:** single-noauth, single-auth, valkey-noauth and valkey-auth take approximately 31 to 32 s each. sentinel-auth and valkey-sentinel-auth take 15 s. cluster-auth and valkey-cluster-auth take 3 to 4 s. single-unix takes 1.6 s. The total is 209 s with the Docker startup. Before T4, each standalone deployment took approximately 40 s.
-- **CI tier (`npm run test:ci`):** single-noauth and valkey-noauth take approximately 18 s. sentinel-auth takes 15 s. cluster-auth takes 3.5 s. single-auth takes 2.5 s. The total is 83 s with the Docker startup.
+- **CI tier (`npm run test:ci`):** single-noauth and valkey-noauth take approximately 19 to 21 s. sentinel-auth takes 15 s. cluster-auth takes 3.5 s. single-auth takes 2.5 s. The total is 83 s with the Docker startup.
 
-After a change to a test or to the runtime, run `TEST_COVERAGE=1 npm test` again. If the CI value does not change, do not change the thresholds.
+After a change to a test or to the runtime, run `TEST_COVERAGE=1 npm test` again. To check the CI gate, run `TEST_COVERAGE=1 npm run test:ci`. Then merge the raw data of the five CI deployments and run `c8 check-coverage` with the CI thresholds, as the `coverage` job in `.github/workflows/ci.yml` does. On 2026-12-11 the merged CI value was 95.33 % lines, 90.3 % branches and 96.77 % functions. If the CI value does not change, do not change the thresholds.
 
 ## Main command
 

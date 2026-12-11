@@ -63,6 +63,16 @@ On GitHub, do these tasks before the first release. If the environment `release`
 3. Merge to `main`.
 4. Publish a GitHub Release with the tag `v<version>`. The tag must be a stable `vX.Y.Z`. Its commit must be on `main`. It must be equal to the `package.json` version. If it is not, the workflow stops before it publishes.
 
+## Local release rehearsal
+
+Before you publish, run the `pack` job of `release.yml` on your computer. This rehearsal does not publish.
+
+1. Run `npm pack --ignore-scripts --json --pack-destination <dir1>`. Then run `node .github/scripts/check-pack.cjs` on the JSON output.
+2. Run `sha256sum` on the tarball. Pack again with `--pack-destination <dir2>`. Compare the two tarballs. They must be byte-identical.
+3. In an empty folder, install `node-red@5` and the tarball. In that folder, run `node <checkout>/.github/scripts/smoke.cjs . @pauldeng/node-red-contrib-redis`, with the absolute path of your checkout. It must load all six node types.
+
+CI runs `actionlint` on the workflows. Its configuration is in `.github/actionlint.yaml`.
+
 ## Release workflow
 
 `release.yml` has three jobs.

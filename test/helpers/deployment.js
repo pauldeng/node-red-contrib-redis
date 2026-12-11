@@ -45,7 +45,11 @@ function directRedis(overrides = {}) {
   return new Redis(redisOptions(overrides));
 }
 
+// Slow cases (they wait out a real deadline) run only in the local tier, not in CI.
+const LOCAL_TIER_ONLY = process.env.TEST_TIER === "ci" ? "local tier only (slow)" : false;
+
 module.exports = {
+  LOCAL_TIER_ONLY,
   directRedis,
   redisConfigNode,
   redisOptions,

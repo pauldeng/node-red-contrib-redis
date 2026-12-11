@@ -39,6 +39,11 @@ jobs:
       - run: node --test scripts/check-async-style.test.js
       - run: npm run check:docs
       - run: node --test scripts/check-docs.test.js
+      - name: Lint the workflows (actionlint 1.7.12, config in .github/actionlint.yaml)
+        if: matrix.npm == '12.2.3'
+        run: >-
+          docker run --rm -v "$PWD":/repo --workdir /repo
+          rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
       - run: npm audit --omit=dev
       - name: Pack and check the package contents
         run: |

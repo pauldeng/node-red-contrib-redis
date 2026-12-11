@@ -9,7 +9,12 @@ const assert = require("node:assert/strict");
 const net = require("node:net");
 const { EventEmitter, on, once } = require("node:events");
 const { onCommands } = require("./helpers/resp-peer");
-const { directRedis, redisConfigNode, redisOptions } = require("./helpers/deployment");
+const {
+  LOCAL_TIER_ONLY,
+  directRedis,
+  redisConfigNode,
+  redisOptions,
+} = require("./helpers/deployment");
 const { catchNode, complete, debug, flow, inject } = require("./helpers/flows");
 const { startNodeRed } = require("./helpers/node-red");
 
@@ -792,6 +797,7 @@ describe("redis-lua-script on the real Node-RED harness", () => {
       "a reload whose FUNCTION LOAD never answers fails the input at the deadline",
       {
         timeout: 40_000,
+        skip: LOCAL_TIER_ONLY,
       },
       async () => {
         const proxy = await loadHoldingProxy();

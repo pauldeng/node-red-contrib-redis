@@ -10,7 +10,12 @@ const { describe, it, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const { EventEmitter, on } = require("node:events");
 const net = require("node:net");
-const { directRedis, redisConfigNode, redisOptions } = require("./helpers/deployment");
+const {
+  LOCAL_TIER_ONLY,
+  directRedis,
+  redisConfigNode,
+  redisOptions,
+} = require("./helpers/deployment");
 const { onCommands } = require("./helpers/resp-peer");
 const { debug, flow, inject } = require("./helpers/flows");
 const { startNodeRed } = require("./helpers/node-red");
@@ -994,83 +999,87 @@ return n === 9999 ? { payload: { ok: true } } : null;`,
     assert.equal(next.seq, third.seq, "no connected status between two follow-up failures");
   });
 
-  it("an idle timeout does not clear a follow-up failure", T, async () => {
-    const list = `${P}nopop-idle`;
-    await client.del(list);
-    await client.rpush(list, "a");
-    await client.acl("SETUSER", NOPOP_USER, "on", ">nopop-pass", "~*", "&*", "+@all", "-lpop");
-    await nr.deploy([
-      CONFIG,
-      redisConfigNode("config-nopop", "NoPop", { username: NOPOP_USER, password: "nopop-pass" }),
-      ...flow(
-        inNode("idle", "blpop", list, {
-          server: "config-nopop",
-          drain: "batch",
-          batchsize: 5,
-          timeout: 1,
-        }),
-        seqCheck(
-          "idle",
-          ["a", "b"].map((payload) => ({ topic: list, payload }))
+  it(
+    "an idle timeout does not clear a follow-up failure",
+    { ...T, skip: LOCAL_TIER_ONLY },
+    async () => {
+      const list = `${P}nopop-idle`;
+      await client.del(list);
+      await client.rpush(list, "a");
+      await client.acl("SETUSER", NOPOP_USER, "on", ">nopop-pass", "~*", "&*", "+@all", "-lpop");
+      await nr.deploy([
+        CONFIG,
+        redisConfigNode("config-nopop", "NoPop", { username: NOPOP_USER, password: "nopop-pass" }),
+        ...flow(
+          inNode("idle", "blpop", list, {
+            server: "config-nopop",
+            drain: "batch",
+            batchsize: 5,
+            timeout: 1,
+          }),
+          seqCheck(
+            "idle",
+            ["a", "b"].map((payload) => ({ topic: list, payload }))
+          ),
+          debug("d-idle"),
+          inject("idle-mark", undefined, ["d-mark"]),
+          debug("d-mark")
         ),
-        debug("d-idle"),
-        inject("idle-mark", undefined, ["d-mark"]),
-        debug("d-mark")
-      ),
-    ]);
-    const isRetry = (d, rec) => rec.id === "idle" && d.text === "retrying";
-    const first = await nr.waitFor("status", isRetry);
-    // the second BLPOP times out after 1 s and the third one is the proof that it did
-    await mon.find((r) => r.args[0] === "blpop" && r.args[1] === list, { nth: 3 });
-    await client.rpush(list, "b");
-    await expectOk(["idle"]);
-    const second = await nr.waitFor("status", isRetry, { after: first.seq });
-    const next = await nr.waitFor(
-      "status",
-      (d, rec) => rec.id === "idle" && (d.text === "connected" || rec.seq === second.seq),
-      { after: first.seq }
-    );
-    assert.equal(next.seq, second.seq, "no connected status after the idle timeout");
+      ]);
+      const isRetry = (d, rec) => rec.id === "idle" && d.text === "retrying";
+      const first = await nr.waitFor("status", isRetry);
+      // the second BLPOP times out after 1 s and the third one is the proof that it did
+      await mon.find((r) => r.args[0] === "blpop" && r.args[1] === list, { nth: 3 });
+      await client.rpush(list, "b");
+      await expectOk(["idle"]);
+      const second = await nr.waitFor("status", isRetry, { after: first.seq });
+      const next = await nr.waitFor(
+        "status",
+        (d, rec) => rec.id === "idle" && (d.text === "connected" || rec.seq === second.seq),
+        { after: first.seq }
+      );
+      assert.equal(next.seq, second.seq, "no connected status after the idle timeout");
 
-    // A failed blocking pop does not clear the follow-up failure. Deny BLPOP until it fails,
-    // allow it again, and wait for one more cycle: an idle timeout must stay quiet.
-    // /comms batches its records: a Debug record sent now arrives after every earlier status.
-    const flushed = async () => {
-      const at = nr.mark();
-      await nr.inject("idle-mark");
-      await nr.waitFor("debug", (d) => d.id === "d-mark", { after: at });
-    };
-    const isBlpop = (r) => r.args[0] === "blpop" && r.args[1] === list;
-    const cursor = nr.mark();
-    await client.acl("SETUSER", NOPOP_USER, "-blpop");
-    await nr.waitFor("log", (l) => /redis-in blpop error, retrying: .*NOPERM/.test(l), {
-      after: cursor,
-    });
-    await client.acl("SETUSER", NOPOP_USER, "+blpop");
-    const pops = mon.records.filter(isBlpop).length;
-    await mon.find(isBlpop, { nth: pops + 2 }); // the first one blocks 1 s, the second one follows
-    await flushed();
-    const connected = (d, rec) => rec.id === "idle" && d.text === "connected";
-    assert.deepEqual(
-      nr.history(cursor).filter((r) => r.kind === "status" && connected(r.data, r)),
-      [],
-      "a failed BLPOP must not make the next idle timeout show connected"
-    );
+      // A failed blocking pop does not clear the follow-up failure. Deny BLPOP until it fails,
+      // allow it again, and wait for one more cycle: an idle timeout must stay quiet.
+      // /comms batches its records: a Debug record sent now arrives after every earlier status.
+      const flushed = async () => {
+        const at = nr.mark();
+        await nr.inject("idle-mark");
+        await nr.waitFor("debug", (d) => d.id === "d-mark", { after: at });
+      };
+      const isBlpop = (r) => r.args[0] === "blpop" && r.args[1] === list;
+      const cursor = nr.mark();
+      await client.acl("SETUSER", NOPOP_USER, "-blpop");
+      await nr.waitFor("log", (l) => /redis-in blpop error, retrying: .*NOPERM/.test(l), {
+        after: cursor,
+      });
+      await client.acl("SETUSER", NOPOP_USER, "+blpop");
+      const pops = mon.records.filter(isBlpop).length;
+      await mon.find(isBlpop, { nth: pops + 2 }); // the first one blocks 1 s, the second one follows
+      await flushed();
+      const connected = (d, rec) => rec.id === "idle" && d.text === "connected";
+      assert.deepEqual(
+        nr.history(cursor).filter((r) => r.kind === "status" && connected(r.data, r)),
+        [],
+        "a failed BLPOP must not make the next idle timeout show connected"
+      );
 
-    // A reconnect shows retrying, not connected, while the follow-up still fails.
-    await client.client("KILL", "USER", NOPOP_USER);
-    await nr.waitFor("status", (d, rec) => rec.id === "idle" && d.text === "disconnected", {
-      after: cursor,
-    });
-    const afterKill = mon.records.filter(isBlpop).length;
-    await mon.find(isBlpop, { nth: afterKill + 1 }); // sent after the client is ready again
-    await flushed();
-    assert.deepEqual(
-      nr.history(cursor).filter((r) => r.kind === "status" && connected(r.data, r)),
-      [],
-      "the ready event must not show connected"
-    );
-  });
+      // A reconnect shows retrying, not connected, while the follow-up still fails.
+      await client.client("KILL", "USER", NOPOP_USER);
+      await nr.waitFor("status", (d, rec) => rec.id === "idle" && d.text === "disconnected", {
+        after: cursor,
+      });
+      const afterKill = mon.records.filter(isBlpop).length;
+      await mon.find(isBlpop, { nth: afterKill + 1 }); // sent after the client is ready again
+      await flushed();
+      assert.deepEqual(
+        nr.history(cursor).filter((r) => r.kind === "status" && connected(r.data, r)),
+        [],
+        "the ready event must not show connected"
+      );
+    }
+  );
 
   it(
     "close while the follow-up reply is in flight: nothing is sent, the batch is lost",
