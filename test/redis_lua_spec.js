@@ -6,9 +6,11 @@
 // cache and the function libraries once and then checks each recovery path.
 const { describe, it, before, after } = require("node:test");
 const assert = require("node:assert/strict");
-const { EventEmitter, on } = require("node:events");
-const { directRedis, redisConfigNode } = require("./helpers/deployment");
-const { catchNode, debug, flow, inject } = require("./helpers/flows");
+const net = require("node:net");
+const { EventEmitter, on, once } = require("node:events");
+const { onCommands } = require("./helpers/resp-peer");
+const { directRedis, redisConfigNode, redisOptions } = require("./helpers/deployment");
+const { catchNode, complete, debug, flow, inject } = require("./helpers/flows");
 const { startNodeRed } = require("./helpers/node-red");
 
 const P = "test:t4:lua:";
@@ -558,6 +560,94 @@ describe("redis-lua-script on the real Node-RED harness", () => {
       }
     });
 
+    it("a node retired while its reply is held sends and throws nothing late", T, async () => {
+      const KEY = P + "late:str";
+      const keyed = (id, node) => ({ ...node, id, wires: [["dbg-x"]] });
+      const cmd = (id, command, params) =>
+        keyed(id, { type: "redis-command", server: "cfg", command, topic: "", params });
+      const retiring = [
+        luaNode("late-ok", {
+          keyval: 1,
+          func: "return redis.call('SET', KEYS[1], 'v')",
+          wires: [["dbg-x"]],
+        }),
+        luaNode("late-err", {
+          keyval: 1,
+          func: "return redis.call('LPUSH', KEYS[1], 'x')",
+          wires: [["dbg-x"]],
+        }),
+        cmd("cmd-ok", "SET", '"v"'),
+        cmd("cmd-err", "LPUSH", '"x"'),
+        keyed("out-ok", {
+          type: "redis-out",
+          server: "cfg",
+          command: "rpush",
+          topic: KEY + ":list",
+          obj: false,
+        }),
+        keyed("out-err", {
+          type: "redis-out",
+          server: "cfg",
+          command: "lpush",
+          topic: KEY,
+          obj: false,
+        }),
+      ];
+      const ids = retiring.map((n) => n.id);
+      const flows = (withRetiring) => [
+        cfg(),
+        ...flow(
+          ids.map((id) => inject(`inj-${id}`, id.startsWith("lua") ? [KEY] : "x", [id], KEY)),
+          inject("inj-sib", [], ["sib"]),
+          {
+            id: "sib",
+            type: "redis-command",
+            server: "cfg",
+            command: "PING",
+            topic: "",
+            params: "[]",
+            wires: [["dbg-sib"]],
+          },
+          withRetiring ? retiring : [],
+          catchNode("catch", null, ["dbg-err"]),
+          complete("done", ids, ["dbg-x"]), // a retired node must not complete either
+          debug("dbg-x"),
+          debug("dbg-sib"),
+          debug("dbg-err")
+        ),
+      ];
+      await probe.set(KEY, "v");
+      await nr.deploy(flows(true));
+      await nr.waitFor("status", (d, rec) => rec.id === "sib" && d.text === "connected");
+      // CLIENT PAUSE WRITE holds every write reply on the connection that the sibling keeps open.
+      await probe.client("PAUSE", 10_000, "WRITE");
+      try {
+        for (const id of ids) {
+          await nr.inject(`inj-${id}`);
+        }
+        await nr.deploy(flows(false), "nodes"); // retires the five nodes, not the connection
+        const cursor = nr.mark();
+        await probe.client("UNPAUSE");
+        await nr.inject("inj-sib");
+        // PING replies after the held replies, so every late reply has run by now.
+        await nr.waitFor("debug", (d) => d.id === "dbg-sib", { after: cursor });
+        const late = nr
+          .history(cursor)
+          .filter(
+            (r) =>
+              (r.kind === "debug" && r.id !== "dbg-sib") ||
+              (r.kind === "log" && /\[error\]/.test(r.data))
+          );
+        assert.deepEqual(
+          late.map((r) => [r.kind, r.id, r.data.msg?.topic ?? r.data]),
+          []
+        );
+      } finally {
+        await probe.client("UNPAUSE");
+        await probe.del(KEY, KEY + ":list");
+      }
+    });
+
     it("closing while FCALL is in flight does not recover the library", T, async () => {
       await nr.deploy([
         cfg(),
@@ -571,6 +661,9 @@ describe("redis-lua-script on the real Node-RED harness", () => {
             wires: [[]],
           }),
           catchNode("catch", null, ["dbg-err"]),
+          complete("done", ["lua-late"], ["dbg-err"]),
+          inject("inj-mark", [], ["dbg-mark"]),
+          debug("dbg-mark"),
           debug("dbg-err")
         ),
       ]);
@@ -586,7 +679,16 @@ describe("redis-lua-script on the real Node-RED harness", () => {
         const redeploy = async () => {
           try {
             await nr.deploy(
-              [cfg(), ...flow(catchNode("catch", null, ["dbg-err"]), debug("dbg-err"))],
+              [
+                cfg(),
+                ...flow(
+                  catchNode("catch", null, ["dbg-err"]),
+                  complete("done", ["lua-late"], ["dbg-err"]),
+                  inject("inj-mark", [], ["dbg-mark"]),
+                  debug("dbg-mark"),
+                  debug("dbg-err")
+                ),
+              ],
               "nodes"
             );
             deployed.emit("done", { ok: true });
@@ -602,25 +704,147 @@ describe("redis-lua-script on the real Node-RED harness", () => {
           { after: cursor }
         );
         await probe.client("UNPAUSE");
-        const hit = await nr.waitFor("debug", (d) => d.id === "dbg-err" && d.msg.topic === "m1", {
-          after: cursor,
-        });
-        assert.match(hit.data.msg.error.message, /Function not found/);
         for await (const [r] of finished) {
           if (!r.ok) {
             throw r.err;
           }
           break;
         }
+        // /comms batches its records: a later Debug marker arrives after every earlier record.
+        await nr.inject("inj-mark");
+        await nr.waitFor("debug", (d) => d.id === "dbg-mark", { after: cursor });
         await absent(
           "status",
           (d, rec) => rec.id === "lua-late" && d.text === "library loaded",
           cursor
         );
+        // The held FCALL failed, but the node was closed: no Catch and no Complete record.
+        await absent("debug", (d) => d.id === "dbg-err", cursor);
       } finally {
         await probe.client("UNPAUSE");
       }
     });
+  });
+
+  describe("R7b: a stalled library reload ends at a deadline", () => {
+    // A proxy to the real Redis. After arm(), the first FUNCTION LOAD starts holding: every reply
+    // from Redis waits in a buffer until release(). The commands themselves still go through.
+    async function loadHoldingProxy() {
+      const events = new EventEmitter();
+      const sockets = new Set();
+      const buffered = [];
+      let armed = false;
+      let holding = false;
+      const server = net.createServer((client) => {
+        const upstream = net.connect(redisOptions().port, redisOptions().host);
+        sockets.add(client).add(upstream);
+        for (const s of [client, upstream]) {
+          s.on("error", () => {});
+        }
+        client.on("close", () => upstream.destroy());
+        upstream.on("close", () => client.destroy());
+        upstream.on("data", (buf) => {
+          if (holding) {
+            buffered.push({ client, buf });
+          } else {
+            client.write(buf);
+          }
+        });
+        onCommands(client, (words, _, raw) => {
+          if (armed && words[0] === "function" && words[1] === "load") {
+            armed = false;
+            holding = true;
+            events.emit("held");
+          }
+          upstream.write(raw);
+        });
+      });
+      server.listen(0, "127.0.0.1");
+      try {
+        await once(server, "listening", { signal: AbortSignal.timeout(10_000) });
+      } catch (err) {
+        server.close();
+        throw err;
+      }
+      return {
+        port: server.address().port,
+        events,
+        arm() {
+          armed = true;
+        },
+        release() {
+          armed = false;
+          holding = false;
+          for (const { client, buf } of buffered.splice(0)) {
+            client.write(buf);
+          }
+        },
+        close() {
+          for (const s of sockets) {
+            s.destroy();
+          }
+          server.close();
+        },
+      };
+    }
+
+    it(
+      "a reload whose FUNCTION LOAD never answers fails the input at the deadline",
+      {
+        timeout: 40_000,
+      },
+      async () => {
+        const proxy = await loadHoldingProxy();
+        try {
+          await nr.deploy([
+            redisConfigNode("cfg-px", "Px", {
+              host: "127.0.0.1",
+              port: proxy.port,
+              connectionName: "t4-lua-px",
+            }),
+            ...flow(
+              inject("inj-held", [], ["lua-held"], "held"),
+              luaNode(
+                "held",
+                {
+                  mode: "function",
+                  readonly: true,
+                  func: lib("t4luaheld", "heldfn", "return 1", "no-writes"),
+                  fname: "heldfn",
+                  wires: [["dbg-ok"]],
+                },
+                "cfg-px"
+              ),
+              catchNode("catch", null, ["dbg-err"]),
+              debug("dbg-ok"),
+              debug("dbg-err")
+            ),
+          ]);
+          await status("held", "library loaded");
+          await probe.function("flush");
+          proxy.arm();
+          const held = on(proxy.events, "held", { signal: AbortSignal.timeout(10_000) });
+          const cursor = nr.mark();
+          await nr.inject("inj-held"); // FCALL_RO fails, then the reload's FUNCTION LOAD is held
+          for await (const _ of held) {
+            break; // the proxy holds FUNCTION LOAD: the Catch record below is the deadline
+          }
+          const hit = await nr.waitFor("debug", (d) => d.id === "dbg-err", {
+            after: cursor,
+            ms: 30_000,
+          });
+          assert.equal(hit.data.msg.error.source.id, "lua-held");
+          assert.match(hit.data.msg.error.message, /aborted/i);
+        } finally {
+          try {
+            proxy.release();
+            await nr.deploy([]);
+          } finally {
+            proxy.close();
+          }
+        }
+      }
+    );
   });
 
   describe("shared connection: status fan-out runs each Lua node's load", () => {

@@ -1212,7 +1212,7 @@ The test uses these steps:
 
 The result shows next to the button. Put the pointer on the result to see the connection event names and times.
 
-The result and the run-time log hold only a fixed message and an error code (for example `ECONNREFUSED`). They do not hold options, passwords, or error text from the server. The node logs a failure with `[env:NAME]` or `inline JSON` as the source of the options.
+The result and the run-time log hold only a fixed message and an error code (for example `ECONNREFUSED`). They do not hold options, passwords, or error text from the server. The node logs a failure with `[env]` or `inline JSON` as the source of the options.
 
 The test always ends within 10 seconds. It limits `connectTimeout`, `commandTimeout`, and the Sentinel and Cluster timeouts. It does not try again.
 
@@ -1333,7 +1333,26 @@ If the options set `"enableOfflineQueue": false` and hold no `maintNotifications
       },
       timeout: {
         value: 0,
-        validate: RED.validators.number(),
+        // Blocking pops, as at runtime: blank means 0, otherwise a finite number of 0 or more.
+        // A ${ENV} reference passes; Node-RED resolves it before the runtime reads the value.
+        // The other commands ignore Timeout and keep the plain number check.
+        validate: function (v, opt) {
+          var ok = RED.validators.number(true)(v, opt);
+          var cmd = $("#node-input-command").val() || this.command;
+          if (
+            ok !== true ||
+            !/^(blpop|brpop|bzpopmin|bzpopmax)$/.test(cmd) ||
+            /^\$\{[^}]+\}$/.test(v)
+          ) {
+            return ok;
+          }
+          var n = v === "" || v == null ? 0 : Number(v);
+          return Number.isFinite(n) && n >= 0
+            ? true
+            : opt
+              ? RED._("validator.errors.invalid-num")
+              : false;
+        },
       },
       drain: {
         value: "single",
@@ -1348,6 +1367,9 @@ If the options set `"enableOfflineQueue": false` and hold no `maintNotifications
           }
           if (v === undefined || v === null || v === "") {
             return true; // empty means 100, as at runtime
+          }
+          if (typeof v === "string" && /^\$\{[^}]+\}$/.test(v)) {
+            return true; // Node-RED resolves ${ENV} before the runtime reads the value
           }
           if (typeof v !== "number" && !(typeof v === "string" && /^\d+$/.test(v))) {
             return false;
@@ -1430,7 +1452,7 @@ If the options set `"enableOfflineQueue": false` and hold no `maintNotifications
   </div>
   <div class="form-row" id="node-input-timeout-row">
       <label for="node-input-timeout"><i class="fa fa-clock-o"></i> Timeout</label>
-      <input type="number" id="node-input-timeout" placeholder="0" min="0">
+      <input type="text" id="node-input-timeout" placeholder="0">
   </div>
   <div class="form-row" id="node-input-drain-row">
       <label for="node-input-drain"><i class="fa fa-list"></i> Drain</label>
@@ -1441,7 +1463,7 @@ If the options set `"enableOfflineQueue": false` and hold no `maintNotifications
   </div>
   <div class="form-row" id="node-input-batchsize-row">
       <label for="node-input-batchsize"><i class="fa fa-th-list"></i> Batch size</label>
-      <input type="number" id="node-input-batchsize" placeholder="100" min="2" max="1000" step="1">
+      <input type="text" id="node-input-batchsize" placeholder="100">
   </div>
   <div class="form-row">
       <label for="node-input-obj">&nbsp;</label>

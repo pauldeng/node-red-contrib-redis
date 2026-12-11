@@ -192,6 +192,7 @@ describe("node status and test-connection route", () => {
     ENV.T4_SECRET_JSON = JSON.stringify({ ...bad, username: "app", password: SECRET });
     ENV.T4_SECRET_URI = `redis://app:${SECRET}@127.0.0.1:${port}`;
     ENV.T4_MARKER = JSON.stringify(bad);
+    ENV["T4.DOTTED.OPTIONS"] = JSON.stringify({ ...redisOptions(), connectionName: "t4-dotted" });
     for (const [k, v] of Object.entries(ENV)) {
       process.env[k] = v;
     }
@@ -573,8 +574,52 @@ describe("node status and test-connection route", () => {
     it("rejects an unset env var with a clear 400", T, async () => {
       const missing = await post({ optionsType: "env", options: "T4_NOT_SET" }, 400);
       assert.equal(missing.success, false);
-      assert.match(missing.message, /Environment variable T4_NOT_SET is not set/);
+      assert.equal(missing.message, "Connection test failed: Environment variable is not set");
+      assert.doesNotMatch(JSON.stringify(missing), /T4_NOT_SET/);
     });
+
+    it(
+      "looks up any env name, such as one with a dot, and never echoes a missing name",
+      T,
+      async () => {
+        const cursor = nr.mark();
+        const ok = await post({ optionsType: "env", options: "${T4.DOTTED.OPTIONS}" }, 200);
+        assert.equal(ok.success, true);
+        const missing = await post({ optionsType: "env", options: "T4.NOT.SET" }, 400);
+        assert.equal(missing.message, "Connection test failed: Environment variable is not set");
+        assert.doesNotMatch(JSON.stringify(missing), /T4\.NOT\.SET/);
+        // A config node with the same dotted name connects; an unset one logs a fixed error.
+        const redisOut = (id, server) => ({
+          id,
+          type: "redis-out",
+          server,
+          command: "rpush",
+          topic: KEY + "dot",
+          obj: false,
+          wires: [],
+        });
+        const envConfig = (id, name) => ({
+          id,
+          type: "redis-config",
+          name: "Env " + id,
+          options: name,
+          optionsType: "env",
+          cluster: false,
+        });
+        await nr.deploy([
+          envConfig("cfg-dot", "T4.DOTTED.OPTIONS"),
+          envConfig("cfg-dot-miss", "T4.NOT.SET"),
+          ...flow(redisOut("dot-out", "cfg-dot"), redisOut("dot-miss", "cfg-dot-miss")),
+        ]);
+        await statusOf("dot-out", green);
+        await nr.waitFor("error", (l) => /Environment variable is not set/.test(l), {
+          after: cursor,
+        });
+        const named = nr.history(cursor).filter((r) => /T4\.NOT\.SET/.test(JSON.stringify(r.data)));
+        assert.deepEqual(named, []);
+        await nr.deploy([good, badConfig()]);
+      }
+    );
 
     it(
       "keeps every secret out of the responses and the log; only allowlisted fields",
@@ -621,7 +666,7 @@ describe("node status and test-connection route", () => {
           { optionsType: "env", options: `redis://app:${SECRET}@127.0.0.1:6379` },
           400
         );
-        assert.match(badName.message, /name is not valid/);
+        assert.equal(badName.message, "Connection test failed: Environment variable is not set");
         bodies.push(invalid, badName);
         for (const body of bodies.slice(1, 4)) {
           assert.equal(body.success, false);
@@ -629,20 +674,20 @@ describe("node status and test-connection route", () => {
         // The last failed test ends the log: collect every line after the cursor up to it.
         await post({ optionsType: "env", options: "T4_MARKER" }, 500);
         const lines = [];
-        let marked = false;
+        let events = 0;
         await nr.waitFor(
           "log",
           (l) => {
             lines.push(l);
-            marked ||= /\[env:T4_MARKER\]/.test(l) || /options: \[env:T4_MARKER\]/.test(l);
-            return marked && /^events: /.test(l);
+            events += /^events: /.test(l) ? 1 : 0;
+            return events === 5; // closed, two secret envs, the refusing peer, the marker
           },
           { after: cursor }
         );
         const log = lines.join("\n");
         assert.match(log, /ECONNREFUSED/);
         assert.match(log, /options: inline JSON/);
-        assert.match(log, /options: \[env:T4_SECRET_JSON\]/);
+        assert.match(log, /options: \[env\]/);
         assert.doesNotMatch(JSON.stringify(bodies), new RegExp(SECRET));
         assert.doesNotMatch(log, new RegExp(SECRET));
       }

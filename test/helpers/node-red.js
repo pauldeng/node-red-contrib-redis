@@ -79,6 +79,8 @@ async function startNodeRed({
     bus.emit("record", rec);
   };
   const mark = () => records.length;
+  // The records between two cursors (`until` defaults to now): for "nothing arrived" checks.
+  const history = (after = 0, until = records.length) => records.slice(after, until);
   const tail = () =>
     records
       .filter((r) => r.kind === "log")
@@ -315,7 +317,7 @@ async function startNodeRed({
     };
     const inject = (nodeId) => api("POST", `/inject/${nodeId}`);
 
-    return { base, userDir, api, deploy, inject, mark, waitFor, stop };
+    return { base, userDir, api, deploy, inject, mark, history, waitFor, stop };
   } catch (err) {
     try {
       await stop();

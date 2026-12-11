@@ -139,15 +139,25 @@ This file documents all notable changes to this project. This project follows
 - `redis-in` `xreadgroup` works with `replyMapping: "resp3"` in the connection options.
   Before, the node did not read the object reply and sent no messages.
 - `redis-lua-script` starts no recovery and reports no status or error after it closes. An
-  input that arrives during close fails with "redis-lua-script node is closed". The node
+  input that arrives during close is dropped without an error. The node
   ignores a `FUNCTION LOAD` or `SCRIPT LOAD` that finishes after close.
 - `redis-out` `xadd` flattens a large object payload in linear time.
 - `redis-instance` clears its context key on close only when the key holds its own client. A
   partial redeploy does not remove the client of another instance.
 - Close stays bounded (2 seconds) when `QUIT` does not reply on a half-open connection. This is also
   true with a large `disconnectTimeout`.
-- An error message for invalid JSON options or an invalid environment-variable name does not
-  show part of the value.
+- An error message for invalid JSON options or a missing environment variable does not show
+  part of the value or the variable name. The Test connection log names the source as `[env]`.
+- `redis-config` finds an environment variable of any name again, such as `REDIS.OPTIONS`.
+  An earlier build of this release rejected names that are not plain identifiers.
+- `redis-command`, `redis-out` and `redis-lua-script` send no message, raise no error and
+  trigger no Complete node after they close. This is also true when a Redis reply arrives late.
+- `redis-lua-script` stops a `FUNCTION LOAD` wait after 10 seconds or at close.
+- `redis-in` batch drain shows `retrying` instead of `connected` while the follow-up pop still
+  fails. A failed blocking pop or a reconnect does not change this.
+- The editor of `redis-in` rejects a negative or non-numeric Timeout for blocking pops, as the
+  runtime does. An empty Timeout, `0` and a `${ENV}` reference stay valid. The Timeout field
+  keeps a saved `${ENV}` reference.
 
 ## [3.0.0] - 2026-08-09
 

@@ -71,7 +71,6 @@ Uncovered runtime lines (all local deployments merged, 2026-12-11). Each entry h
 | `redis.js`: `redis-in` subscribe error after close, terminal connect failure                | Race windows (an error after close, or a client that ends during connect) a flow cannot time reliably               |
 | `redis.js`: Lua library load with no cluster master                                         | A live cluster always has masters. ioredis fails earlier when it knows no master                                    |
 | `redis.js`: shared Lua library load failure                                                 | The load error path for a second node that waits. The tests cover the single-node failure path.                     |
-| `redis.js`: `redis-lua-script` input after close                                            | Node-RED does not send input to a closed node                                                                       |
 | `redis.js`: context store given as a module object                                          | The harness passes settings as JSON, so a store can only be named by string                                         |
 | `redis.js`: `redis-instance` context write that throws                                      | No real store throws on `set` with a valid key                                                                      |
 | `lib/args.js`: empty env name, non-object secrets, bad stored JSON                          | Defensive input guards. The editor does not send these shapes.                                                      |
@@ -250,6 +249,7 @@ Node behavior and lifecycle:
 - `redis_out_spec.js` — `redis-out`: `xadd`, `zadd` and list payload format
 - `redis_command_spec.js` tests `redis-command` arguments, Params, the `SELECT` warning and Block mode. It also tests the "routes to its own config's DB" table for the command, out and Lua nodes.
 - `redis_status_spec.js` — the real Node-RED harness. It tests the status for each node type, the `CLIENT KILL` reconnect and a join during a reconnect. It also tests a graceful close, an absent config, `maintNotifications` and the `POST /redis-config/test` route.
+- `redis_closed_input_spec.js` — calls the input handlers of `redis-command`, `redis-out` and `redis-lua-script` after their close started. Node-RED never routes input to a stopped node, so this spec is the only test of that guard.
 - `redis_connections_spec.js` — the connection registry: shared keys, reference counts, close
 - `redis_status_slow_spec.js` — stalled-peer deadlines and bounded close (local only)
 - `redis_instance_spec.js` — `redis-instance`: the client in the flow or global context, the context clear on close and the context-store rule. It starts one Node-RED child for each `contextStorage` layout. The settings are JSON, so the test cannot use a store module object from `require()`.

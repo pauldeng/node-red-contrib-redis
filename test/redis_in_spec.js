@@ -1013,7 +1013,9 @@ return n === 9999 ? { payload: { ok: true } } : null;`,
           "idle",
           ["a", "b"].map((payload) => ({ topic: list, payload }))
         ),
-        debug("d-idle")
+        debug("d-idle"),
+        inject("idle-mark", undefined, ["d-mark"]),
+        debug("d-mark")
       ),
     ]);
     const isRetry = (d, rec) => rec.id === "idle" && d.text === "retrying";
@@ -1029,6 +1031,45 @@ return n === 9999 ? { payload: { ok: true } } : null;`,
       { after: first.seq }
     );
     assert.equal(next.seq, second.seq, "no connected status after the idle timeout");
+
+    // A failed blocking pop does not clear the follow-up failure. Deny BLPOP until it fails,
+    // allow it again, and wait for one more cycle: an idle timeout must stay quiet.
+    // /comms batches its records: a Debug record sent now arrives after every earlier status.
+    const flushed = async () => {
+      const at = nr.mark();
+      await nr.inject("idle-mark");
+      await nr.waitFor("debug", (d) => d.id === "d-mark", { after: at });
+    };
+    const isBlpop = (r) => r.args[0] === "blpop" && r.args[1] === list;
+    const cursor = nr.mark();
+    await client.acl("SETUSER", NOPOP_USER, "-blpop");
+    await nr.waitFor("log", (l) => /redis-in blpop error, retrying: .*NOPERM/.test(l), {
+      after: cursor,
+    });
+    await client.acl("SETUSER", NOPOP_USER, "+blpop");
+    const pops = mon.records.filter(isBlpop).length;
+    await mon.find(isBlpop, { nth: pops + 2 }); // the first one blocks 1 s, the second one follows
+    await flushed();
+    const connected = (d, rec) => rec.id === "idle" && d.text === "connected";
+    assert.deepEqual(
+      nr.history(cursor).filter((r) => r.kind === "status" && connected(r.data, r)),
+      [],
+      "a failed BLPOP must not make the next idle timeout show connected"
+    );
+
+    // A reconnect shows retrying, not connected, while the follow-up still fails.
+    await client.client("KILL", "USER", NOPOP_USER);
+    await nr.waitFor("status", (d, rec) => rec.id === "idle" && d.text === "disconnected", {
+      after: cursor,
+    });
+    const afterKill = mon.records.filter(isBlpop).length;
+    await mon.find(isBlpop, { nth: afterKill + 1 }); // sent after the client is ready again
+    await flushed();
+    assert.deepEqual(
+      nr.history(cursor).filter((r) => r.kind === "status" && connected(r.data, r)),
+      [],
+      "the ready event must not show connected"
+    );
   });
 
   it(

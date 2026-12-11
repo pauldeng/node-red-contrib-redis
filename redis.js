@@ -18,6 +18,8 @@ module.exports = function (RED) {
 
   const BLOCKING_RETRY_BASE_MS = 250;
   const BLOCKING_RETRY_CAP_MS = 5000;
+  // Deadline for one wait on a Lua FUNCTION LOAD; the node's close aborts it earlier.
+  const LUA_LOAD_TIMEOUT_MS = 10_000;
 
   // Equal-jitter capped exponential backoff for supervised blocking-input loops.
   // Never returns 0, so an immediately-rejecting command cannot become a busy loop.
@@ -147,7 +149,16 @@ module.exports = function (RED) {
     let running = true;
     const retry = new AbortController();
 
-    let removeListeners = attachStatusListeners(node, client);
+    // The last failure was the batch follow-up pop. Only a working follow-up clears it, and
+    // "connected" stays hidden while it is set.
+    let followUpFailed = false;
+    let removeListeners = attachStatusListeners(node, client, () =>
+      node.status(
+        followUpFailed
+          ? { fill: "yellow", shape: "ring", text: "retrying" }
+          : { fill: "green", shape: "dot", text: "connected" }
+      )
+    );
 
     node.on("close", async (undeploy, done) => {
       removeListeners();
@@ -347,7 +358,6 @@ module.exports = function (RED) {
       };
       (async () => {
         let attempt = 0;
-        let followUpFailed = false; // the last failure was the follow-up pop
         while (running) {
           let failing = node.command;
           try {
@@ -391,7 +401,7 @@ module.exports = function (RED) {
             }
           } catch (e) {
             if (!running) break;
-            followUpFailed = failing !== node.command;
+            followUpFailed ||= failing !== node.command;
             attempt += 1;
             node.warn("redis-in " + failing + " error, retrying: " + e.message);
             node.status({ fill: "yellow", shape: "ring", text: "retrying" });
@@ -420,8 +430,12 @@ module.exports = function (RED) {
     let id = n.server;
     let client = getConn(this.server, id);
     let removeListeners = attachStatusListeners(node, client);
+    // Set first in the close handler: a late Redis reply of a closed node reaches no wire, Catch or
+    // Complete node, so the input handler returns without send() or done().
+    let closed = false;
 
     node.on("close", async function (done) {
+      closed = true;
       removeListeners();
       node.status({});
       await disconnect(id);
@@ -430,6 +444,9 @@ module.exports = function (RED) {
     });
 
     node.on("input", async function (msg, send, done) {
+      // An input that was already routed when close started: no command, no send and no done(),
+      // because done() would still trigger a Catch or Complete node.
+      if (closed) return;
       var topic;
       if (msg.topic !== undefined && msg.topic !== "") {
         topic = msg.topic;
@@ -458,8 +475,10 @@ module.exports = function (RED) {
           } else {
             await client[node.command](topic, msg.payload);
           }
+          if (closed) return; // no done(): it would still trigger a Complete node
           done();
         } catch (err) {
+          if (closed) return;
           done(err);
         }
       }
@@ -498,8 +517,12 @@ module.exports = function (RED) {
 
     let client = getConn(this.server, id);
     let removeListeners = attachStatusListeners(node, client);
+    // Set first in the close handler: a late Redis reply of a closed node reaches no wire, Catch or
+    // Complete node, so the input handler returns without send() or done().
+    let closed = false;
 
     node.on("close", async function (done) {
+      closed = true;
       removeListeners();
       node.status({});
       await disconnect(id, node.block);
@@ -508,6 +531,9 @@ module.exports = function (RED) {
     });
 
     node.on("input", async function (msg, send, done) {
+      // An input that was already routed when close started: no command, no send and no done(),
+      // because done() would still trigger a Catch or Complete node.
+      if (closed) return;
       let topic = undefined;
 
       if (msg.topic !== undefined && msg.topic !== "") {
@@ -555,10 +581,13 @@ module.exports = function (RED) {
       }
       try {
         const res = await client.call(command, ...callArgs);
+        if (closed) return; // no done(): it would still trigger a Complete node
+
         msg.payload = res;
         send(msg);
         done();
       } catch (err) {
+        if (closed) return;
         done(err);
       }
     });
@@ -600,6 +629,9 @@ module.exports = function (RED) {
     // standalone/sentinel has a single target. Loads run in parallel.
     // All-or-nothing on purpose: a partial cluster load is reported (and
     // logged) as a failure rather than silently serving only some shards.
+    const closing = new AbortController();
+    const loadSignal = () =>
+      AbortSignal.any([AbortSignal.timeout(LUA_LOAD_TIMEOUT_MS), closing.signal]);
     const loadLibraryOn = async function () {
       const targets = typeof client.nodes === "function" ? client.nodes("master") : [client];
       if (targets.length === 0) {
@@ -620,7 +652,7 @@ module.exports = function (RED) {
         }
       };
       const names = [];
-      const iterator = on(results, "result");
+      const iterator = on(results, "result", { signal: loadSignal() });
       targets.forEach((c, index) => loadOn(c, index));
       for await (const [r] of iterator) {
         if (!r.ok) throw r.err;
@@ -650,7 +682,7 @@ module.exports = function (RED) {
         loading = true;
         runSharedLoad(); // not awaited; it always yields before it emits
       }
-      const [r] = await once(loadEvents, "loaded");
+      const [r] = await once(loadEvents, "loaded", { signal: loadSignal() });
       if (r.ok) return r.value;
       throw r.err;
     };
@@ -708,6 +740,7 @@ module.exports = function (RED) {
 
     node.on("close", async function (done) {
       closed = true;
+      closing.abort();
       removeListeners();
       node.status({});
       await disconnect(id);
@@ -716,10 +749,9 @@ module.exports = function (RED) {
     });
 
     node.on("input", async function (msg, send, done) {
-      if (closed) {
-        done(new Error("redis-lua-script node is closed"));
-        return;
-      }
+      // An input that was already routed when close started: no command, no send and no done(),
+      // because done() would still trigger a Catch or Complete node.
+      if (closed) return;
 
       // Fail fast on configuration errors — no Redis round-trip, no status
       // writes here (connection status is owned by the listeners; the on-ready
@@ -796,10 +828,13 @@ module.exports = function (RED) {
           const evalCmd = node.readonly ? "eval_ro" : "eval";
           res = await client[evalCmd](argsWith(node.func));
         }
+        if (closed) return; // no done(): it would still trigger a Complete node
+
         msg.payload = res;
         send(msg);
         done();
       } catch (err) {
+        if (closed) return;
         done(err);
       }
     });

@@ -570,6 +570,16 @@ test.describe("Node-RED Redis editor", () => {
     await expect(page.locator("#node-input-groupname-row")).toBeHidden();
     await expect(page.locator("#node-input-consumername-row")).toBeHidden();
 
+    // Timeout: the runtime accepts a finite number of 0 or more, and blank means 0.
+    await setInputValue(page, "#node-input-timeout", "-1");
+    await expect(page.locator("#node-input-timeout")).toHaveClass(/input-error/);
+    await setInputValue(page, "#node-input-timeout", "0");
+    await expect(page.locator("#node-input-timeout")).not.toHaveClass(/input-error/);
+    await setInputValue(page, "#node-input-timeout", "");
+    await expect(page.locator("#node-input-timeout")).not.toHaveClass(/input-error/);
+    await setInputValue(page, "#node-input-timeout", "${T}"); // kept, not cleared
+    await expect(page.locator("#node-input-timeout")).not.toHaveClass(/input-error/);
+
     // Drain mode is for blocking pops only; the batch size only for the batch mode.
     await expect(page.locator("#node-input-drain-row")).toBeVisible();
     await expect(page.locator("#node-input-batchsize-row")).toBeHidden();
@@ -579,17 +589,25 @@ test.describe("Node-RED Redis editor", () => {
     await expect(page.locator("#node-input-batchsize")).toHaveClass(/input-error/);
     await setInputValue(page, "#node-input-batchsize", "");
     await expect(page.locator("#node-input-batchsize")).not.toHaveClass(/input-error/); // 100
-    await setInputValue(page, "#node-input-batchsize", "250");
+    await setInputValue(page, "#node-input-batchsize", "${BATCH_SIZE}");
     await expect(page.locator("#node-input-batchsize")).not.toHaveClass(/input-error/);
+    await expect(page.locator("#node-input-batchsize")).toHaveValue("${BATCH_SIZE}");
     await page.locator("#node-dialog-ok").click();
     await page.locator("#node-dialog-ok").waitFor({ state: "hidden" });
     await page.evaluate(() => RED.editor.edit(RED.nodes.node("redis-in-1")));
     await page.waitForSelector("#node-input-command", { state: "visible" });
     await expect(page.locator("#node-input-drain")).toHaveValue("batch");
-    await expect(page.locator("#node-input-batchsize")).toHaveValue("250");
+    await expect(page.locator("#node-input-batchsize")).toHaveValue("${BATCH_SIZE}"); // survives
     await expect(page.locator("#node-input-batchsize-row")).toBeVisible();
+    await expect(page.locator("#node-input-timeout")).toHaveValue("${T}"); // survives open + OK
 
     await setSelectValue(page, "#node-input-command", "subscribe");
+    // Only blocking pops reject a negative Timeout; the other commands ignore the field.
+    expect(
+      await page.evaluate(() =>
+        RED.nodes.getType("redis-in").defaults.timeout.validate.call({ command: "subscribe" }, "-1")
+      )
+    ).toBe(true);
     await expect(page.locator("#node-input-drain-row")).toBeHidden();
     await expect(page.locator("#node-input-batchsize-row")).toBeHidden();
     await expect(page.locator("#node-input-timeout-row")).toBeHidden();

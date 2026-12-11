@@ -48,6 +48,7 @@ const CI_SPECS = [
   "redis_out_spec.js",
   "redis_command_spec.js",
   "redis_lua_spec.js",
+  "redis_closed_input_spec.js",
   "redis_instance_spec.js",
   "ioredis_v6_characterization_spec.js",
   "redis_command_datalist_spec.js",
