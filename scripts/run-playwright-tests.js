@@ -46,7 +46,7 @@ async function main() {
       await startDeployment(DEPLOYMENT, { clusterInit: true });
       console.log("==> playwright-editor: running browser tests");
       const clusterOptions = JSON.stringify([authOptions(7000), authOptions(7001)]);
-      const { code } = await exec(PLAYWRIGHT, ["test", "--config", "playwright.config.js"], {
+      const { code } = await exec(PLAYWRIGHT, ["test", "--config", "playwright.config.js", ...process.argv.slice(2)], {
         env: Object.assign(
           {
             REDIS_PLAYWRIGHT_NOAUTH_OPTIONS: JSON.stringify(noauthOptions(6379)),
