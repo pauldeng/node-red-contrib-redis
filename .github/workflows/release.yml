@@ -1,51 +1,180 @@
 name: Release
 
+# Publishing happens only from CI, when the owner publishes a GitHub Release vX.Y.Z.
+# npm trusted publishing authenticates the `publish` job with GitHub OIDC: no npm token anywhere.
+#
+# Design: `pack` builds and tests ONE tarball. `publish` publishes exactly that file. `assets`
+# attaches exactly that file and its SHA256SUMS to the release. The three jobs hand the file over
+# as a workflow artifact, so nothing waits for or polls the npm registry.
+# A re-run of `publish` or `assets` reuses the artifact of `pack` (its name has the run attempt, so
+# a full workflow re-run does not collide with an existing name).
+# The release already exists when `assets` runs, so "immutable releases" must stay off in the
+# repository settings (see docs/RELEASE.md).
+
 on:
   release:
     types: [published]
-  # Escape hatch: publishes whatever version the selected ref carries.
-  workflow_dispatch:
+
+# One release at a time. Every queued run waits; a newer one does not replace an older one.
+concurrency: { group: release, cancel-in-progress: false, queue: max }
 
 permissions:
   contents: read
-  id-token: write # OIDC token for npm trusted publishing + provenance
 
 jobs:
-  publish:
-    name: Publish to npm
+  pack:
+    name: Verify and pack
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      # The whole history, to check that the release commit is on main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 0 }
+      # No package cache: a poisoned cache must not reach the tarball that is published.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
-          cache: npm
-          registry-url: https://registry.npmjs.org
-      - run: npm install -g npm@latest
-      - run: npm ci
-      - name: Verify package.json matches the release tag
-        if: github.event_name == 'release'
+          # Exact patch: a full re-run must pack the same bytes, or publish sees a different tarball.
+          node-version: "24.24.0"
+          package-manager-cache: false
+      # Only a stable release vX.Y.Z of a commit on main, with a matching package.json, publishes.
+      - name: Check the release
         env:
-          TAG: ${{ github.event.release.tag_name }}
-        run: node -e "const pkg=require('./package.json'); const tag=process.env.TAG.replace(/^v/,''); if (pkg.version !== tag) throw new Error(pkg.version + ' !== ' + tag)"
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          if [ "$PRERELEASE" = "true" ]; then
+            echo "Release $GITHUB_REF_NAME is a prerelease" >&2
+            exit 1
+          fi
+          if ! [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Tag $GITHUB_REF_NAME is not of the form vX.Y.Z" >&2
+            exit 1
+          fi
+          # First parent only: a commit of a merged pull request branch is not a main commit.
+          if ! git rev-list --first-parent origin/main | grep -qx "$GITHUB_SHA"; then
+            echo "Commit $GITHUB_SHA of $GITHUB_REF_NAME is not a commit of main (first parent)" >&2
+            exit 1
+          fi
+          node -e "const v=require('./package.json').version; if (v !== process.argv[1]) throw new Error('package.json ' + v + ' !== tag ' + process.argv[1])" "${GITHUB_REF_NAME#v}"
+      # Trusted publishing needs npm 11.5.1 or newer. Pinned, not latest.
+      - run: npm install -g --ignore-scripts npm@12.2.3
+      - run: npm ci
       - run: npx prettier --check .
       - run: npm audit --omit=dev
       - run: npm test
+        timeout-minutes: 25
       - run: npx playwright install --with-deps chromium
       - run: npm run test:playwright
-      - name: Verify packed package contents
+        timeout-minutes: 15
+      - name: Pack and check the package contents
         run: |
-          npm pack --dry-run --ignore-scripts --json > /tmp/package-manifest.json
-          node <<'NODE'
-          const parsed = require('/tmp/package-manifest.json');
-          // npm <12 prints a top-level array; npm 12+ prints an object keyed by package name.
-          const manifest = Array.isArray(parsed) ? parsed[0] : Object.values(parsed)[0];
-          const allowed = /^(CHANGELOG\.md|LICENSE|README\.md|package\.json|redis\.(?:js|html))$|^(?:icons|examples|docs\/assets\/readme)\//;
-          const unexpected = manifest.files.map((file) => file.path).filter((file) => !allowed.test(file));
-          if (unexpected.length > 0) {
-            throw new Error(`Unexpected package files: ${unexpected.join(', ')}`);
-          }
-          console.log(`Verified ${manifest.entryCount} package files`);
-          NODE
-      # Trusted publishing supplies the credential over OIDC — no npm token.
-      - run: npm publish --access public --provenance
+          mkdir "$RUNNER_TEMP/pack"
+          npm pack --ignore-scripts --json --pack-destination "$RUNNER_TEMP/pack" > "$RUNNER_TEMP/pack.json"
+          file=$(node .github/scripts/check-pack.cjs "$RUNNER_TEMP/pack.json")
+          cd "$RUNNER_TEMP/pack"
+          sha256sum "$file" > SHA256SUMS
+          cat SHA256SUMS
+          echo "PACK_DIR=$RUNNER_TEMP/pack" >> "$GITHUB_ENV"
+          echo "PACK_FILE=$file" >> "$GITHUB_ENV"
+      # The tarball installed into a clean Node-RED 5 outside the repository, and the nodes loaded.
+      - name: Smoke test the tarball
+        timeout-minutes: 5
+        run: |
+          mkdir "$RUNNER_TEMP/userdir"
+          cd "$RUNNER_TEMP/userdir"
+          echo '{}' > package.json
+          npm install --ignore-scripts --no-audit --no-fund node-red@5 "$PACK_DIR/$PACK_FILE"
+          timeout 120 node "$GITHUB_WORKSPACE/.github/scripts/smoke.cjs" . "$(node -p "require('$GITHUB_WORKSPACE/package.json').name")"
+      # The release notes come from the CHANGELOG.md entry of the version. A missing entry
+      # stops the release here, before the publish.
+      - name: Make the release notes
+        run: node scripts/release-notes.js "${GITHUB_REF_NAME#v}" > "$PACK_DIR/release-notes.md"
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-${{ github.run_attempt }}
+          path: |
+            ${{ env.PACK_DIR }}/*.tgz
+            ${{ env.PACK_DIR }}/SHA256SUMS
+            ${{ env.PACK_DIR }}/release-notes.md
+          if-no-files-found: error
+
+  publish:
+    name: Publish to npm
+    needs: pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The environment "release" has a required reviewer (the owner): the publish waits for the
+    # approval. See docs/RELEASE.md. The npm trusted publisher names this environment.
+    environment: release
+    permissions:
+      id-token: write # the OIDC identity that npm trusted publishing uses
+    steps:
+      # No checkout and no project code: this job holds the OIDC identity and only publishes the file.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          check-latest: true # npm 12 needs Node 24.15 or newer; a cached older 24.x must not be used
+          package-manager-cache: false
+      - run: npm install -g --ignore-scripts npm@12.2.3
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.pack.outputs.artifact-id }}
+          merge-multiple: true
+          path: package
+      - name: Publish the tarball unless it is already published
+        working-directory: package
+        run: |
+          sha256sum -c SHA256SUMS
+          file=$(ls ./*.tgz)
+          name=$(tar -xOf "$file" package/package.json | node -p "JSON.parse(require('fs').readFileSync(0)).name")
+          version=$(tar -xOf "$file" package/package.json | node -p "JSON.parse(require('fs').readFileSync(0)).version")
+          if [ "$version" != "${GITHUB_REF_NAME#v}" ]; then
+            echo "Tarball version $version does not match tag $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          local_integrity="sha512-$(openssl dgst -sha512 -binary "$file" | base64 -w0)"
+          # One lookup. E404 means the version does not exist; any other failure stops the job.
+          if remote_integrity=$(npm view "$name@$version" dist.integrity 2> "$RUNNER_TEMP/view.err"); then
+            if [ "$remote_integrity" = "$local_integrity" ]; then
+              echo "$name@$version is already published with the same tarball: skip"
+            else
+              echo "$name@$version exists with a different tarball ($remote_integrity, expected $local_integrity)" >&2
+              exit 1
+            fi
+          elif grep -q E404 "$RUNNER_TEMP/view.err"; then
+            npm publish "$file" --provenance
+          else
+            cat "$RUNNER_TEMP/view.err" >&2
+            exit 1
+          fi
+
+  # Attaches the published tarball and its SHA256SUMS to the GitHub Release.
+  # No checkout, no npm ci: this job can write to the repository, so it runs no project code.
+  # A re-run replaces the assets (--clobber).
+  assets:
+    name: Attach the tarball to the release
+    needs: [pack, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # upload release assets
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.pack.outputs.artifact-id }}
+          merge-multiple: true
+          path: package
+      - name: Verify and attach
+        working-directory: package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c SHA256SUMS
+          gh release upload "$GITHUB_REF_NAME" --clobber --repo "$GITHUB_REPOSITORY" ./*.tgz SHA256SUMS
+      - name: Write the release notes
+        working-directory: package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME" --verify-tag --target "$GITHUB_SHA" --notes-file release-notes.md

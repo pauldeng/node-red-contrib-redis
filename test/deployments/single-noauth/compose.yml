@@ -1,15 +1,20 @@
 services:
   redis:
-    image: ${REDIS_STANDALONE_IMAGE:-redis:latest}
+    image: redis:8.12.2
     command:
       - redis-server
       - --bind
       - 0.0.0.0
       - --protected-mode
-      - "no"
+      - no
       - --save
       - ""
       - --appendonly
-      - "no"
+      - no
     ports:
       - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD-SHELL", '[ "$$(redis-cli ping)" = PONG ]']
+      interval: 1s
+      timeout: 3s
+      retries: 60

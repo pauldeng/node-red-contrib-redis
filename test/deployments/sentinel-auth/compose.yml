@@ -1,6 +1,6 @@
 services:
   redis-master:
-    image: ${REDIS_TOPOLOGY_IMAGE:-redis:latest}
+    image: redis:8.12.2
     network_mode: host
     command:
       - redis-server
@@ -8,9 +8,18 @@ services:
     volumes:
       - ./redis-master.conf:/usr/local/etc/redis/redis.conf:ro
       - redis-master-data:/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          '[ "$$(redis-cli -p 6379 --user node_red -a node-red-pass --no-auth-warning ping)" = PONG ]',
+        ]
+      interval: 1s
+      timeout: 3s
+      retries: 60
 
   redis-replica-6380:
-    image: ${REDIS_TOPOLOGY_IMAGE:-redis:latest}
+    image: redis:8.12.2
     network_mode: host
     command:
       - redis-server
@@ -18,9 +27,18 @@ services:
     volumes:
       - ./redis-replica-6380.conf:/usr/local/etc/redis/redis.conf:ro
       - redis-replica-6380-data:/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          '[ "$$(redis-cli -p 6380 --user node_red -a node-red-pass --no-auth-warning ping)" = PONG ]',
+        ]
+      interval: 1s
+      timeout: 3s
+      retries: 60
 
   redis-replica-6381:
-    image: ${REDIS_TOPOLOGY_IMAGE:-redis:latest}
+    image: redis:8.12.2
     network_mode: host
     command:
       - redis-server
@@ -28,82 +46,87 @@ services:
     volumes:
       - ./redis-replica-6381.conf:/usr/local/etc/redis/redis.conf:ro
       - redis-replica-6381-data:/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          '[ "$$(redis-cli -p 6381 --user node_red -a node-red-pass --no-auth-warning ping)" = PONG ]',
+        ]
+      interval: 1s
+      timeout: 3s
+      retries: 60
 
   sentinel-26379:
-    image: ${REDIS_TOPOLOGY_IMAGE:-redis:latest}
+    image: redis:8.12.2
     network_mode: host
     depends_on:
-      - redis-master
-      - redis-replica-6380
-      - redis-replica-6381
+      redis-master:
+        condition: service_healthy
+      redis-replica-6380:
+        condition: service_healthy
+      redis-replica-6381:
+        condition: service_healthy
     entrypoint:
       - /bin/sh
       - -c
-      - |
-        cat > /tmp/sentinel.conf <<'EOF'
-        port 26379
-        bind 127.0.0.1
-        protected-mode no
-        dir /tmp
-        sentinel monitor mymaster 127.0.0.1 6379 2
-        sentinel auth-user mymaster node_red
-        sentinel auth-pass mymaster node-red-pass
-        sentinel down-after-milliseconds mymaster 1000
-        sentinel failover-timeout mymaster 10000
-        sentinel parallel-syncs mymaster 1
-        EOF
-        exec redis-sentinel /tmp/sentinel.conf
+      - "cat > /tmp/sentinel.conf <<'EOF'\nport 26379\nbind 127.0.0.1\nprotected-mode no\ndir /tmp\nsentinel monitor mymaster 127.0.0.1 6379 2\nsentinel auth-user mymaster node_red\nsentinel auth-pass mymaster node-red-pass\nsentinel down-after-milliseconds mymaster 1000\nsentinel failover-timeout mymaster 10000\nsentinel parallel-syncs mymaster 1\nEOF\nexec redis-sentinel /tmp/sentinel.conf\n"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          'redis-cli -p 26379 sentinel replicas mymaster | awk ''NR%2==1{k=$$0;next} {v=$$0} k=="name"{if(f=="slave"&&l=="ok"&&p!="0")ok=1;f=l=p=""} k=="flags"{f=v} k=="master-link-status"{l=v} k=="slave-priority"{p=v} END{if(f=="slave"&&l=="ok"&&p!="0")ok=1;exit !ok}''',
+        ]
+      interval: 1s
+      timeout: 3s
+      retries: 60
 
   sentinel-26380:
-    image: ${REDIS_TOPOLOGY_IMAGE:-redis:latest}
+    image: redis:8.12.2
     network_mode: host
     depends_on:
-      - redis-master
-      - redis-replica-6380
-      - redis-replica-6381
+      redis-master:
+        condition: service_healthy
+      redis-replica-6380:
+        condition: service_healthy
+      redis-replica-6381:
+        condition: service_healthy
     entrypoint:
       - /bin/sh
       - -c
-      - |
-        cat > /tmp/sentinel.conf <<'EOF'
-        port 26380
-        bind 127.0.0.1
-        protected-mode no
-        dir /tmp
-        sentinel monitor mymaster 127.0.0.1 6379 2
-        sentinel auth-user mymaster node_red
-        sentinel auth-pass mymaster node-red-pass
-        sentinel down-after-milliseconds mymaster 1000
-        sentinel failover-timeout mymaster 10000
-        sentinel parallel-syncs mymaster 1
-        EOF
-        exec redis-sentinel /tmp/sentinel.conf
+      - "cat > /tmp/sentinel.conf <<'EOF'\nport 26380\nbind 127.0.0.1\nprotected-mode no\ndir /tmp\nsentinel monitor mymaster 127.0.0.1 6379 2\nsentinel auth-user mymaster node_red\nsentinel auth-pass mymaster node-red-pass\nsentinel down-after-milliseconds mymaster 1000\nsentinel failover-timeout mymaster 10000\nsentinel parallel-syncs mymaster 1\nEOF\nexec redis-sentinel /tmp/sentinel.conf\n"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          'redis-cli -p 26380 sentinel replicas mymaster | awk ''NR%2==1{k=$$0;next} {v=$$0} k=="name"{if(f=="slave"&&l=="ok"&&p!="0")ok=1;f=l=p=""} k=="flags"{f=v} k=="master-link-status"{l=v} k=="slave-priority"{p=v} END{if(f=="slave"&&l=="ok"&&p!="0")ok=1;exit !ok}''',
+        ]
+      interval: 1s
+      timeout: 3s
+      retries: 60
 
   sentinel-26381:
-    image: ${REDIS_TOPOLOGY_IMAGE:-redis:latest}
+    image: redis:8.12.2
     network_mode: host
     depends_on:
-      - redis-master
-      - redis-replica-6380
-      - redis-replica-6381
+      redis-master:
+        condition: service_healthy
+      redis-replica-6380:
+        condition: service_healthy
+      redis-replica-6381:
+        condition: service_healthy
     entrypoint:
       - /bin/sh
       - -c
-      - |
-        cat > /tmp/sentinel.conf <<'EOF'
-        port 26381
-        bind 127.0.0.1
-        protected-mode no
-        dir /tmp
-        sentinel monitor mymaster 127.0.0.1 6379 2
-        sentinel auth-user mymaster node_red
-        sentinel auth-pass mymaster node-red-pass
-        sentinel down-after-milliseconds mymaster 1000
-        sentinel failover-timeout mymaster 10000
-        sentinel parallel-syncs mymaster 1
-        EOF
-        exec redis-sentinel /tmp/sentinel.conf
-
+      - "cat > /tmp/sentinel.conf <<'EOF'\nport 26381\nbind 127.0.0.1\nprotected-mode no\ndir /tmp\nsentinel monitor mymaster 127.0.0.1 6379 2\nsentinel auth-user mymaster node_red\nsentinel auth-pass mymaster node-red-pass\nsentinel down-after-milliseconds mymaster 1000\nsentinel failover-timeout mymaster 10000\nsentinel parallel-syncs mymaster 1\nEOF\nexec redis-sentinel /tmp/sentinel.conf\n"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          'redis-cli -p 26381 sentinel replicas mymaster | awk ''NR%2==1{k=$$0;next} {v=$$0} k=="name"{if(f=="slave"&&l=="ok"&&p!="0")ok=1;f=l=p=""} k=="flags"{f=v} k=="master-link-status"{l=v} k=="slave-priority"{p=v} END{if(f=="slave"&&l=="ok"&&p!="0")ok=1;exit !ok}''',
+        ]
+      interval: 1s
+      timeout: 3s
+      retries: 60
 volumes:
   redis-master-data:
   redis-replica-6380-data:

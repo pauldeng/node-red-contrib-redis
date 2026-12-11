@@ -1,641 +1,501 @@
 "use strict";
 
-const { afterEach, beforeEach, describe, it } = require("node:test");
-const helper = require("node-red-node-test-helper");
+// redis-config, redis-command, redis-in/out and redis-lua-script against a Redis (or Valkey)
+// Cluster, on the real Node-RED harness. Runs only for the cluster deployments. The routing
+// classes (single key, multi-key, cross-slot, streams, blocking, Lua) come from
+// helpers/cluster-prone.js; everything is observed through the admin API, /comms and direct
+// cluster clients.
+const { describe, it, before, after } = require("node:test");
+const { EventEmitter, on } = require("node:events");
+const assert = require("node:assert/strict");
 const Redis = require("ioredis");
-const redisNode = require("../redis.js");
-const { commandNode, expectError, helperNode, invoke, load } = require("./helpers/topology");
-const { waitForBlockedCommand, waitForNodeProp, waitForSubscription } = require("./helpers/wait");
+const { authCases, crossSlotCases, routingClasses } = require("./helpers/cluster-prone");
+const { debug, flow } = require("./helpers/flows");
+const { startNodeRed } = require("./helpers/node-red");
 const {
-  clusterProneFlow,
-  runClusterProneCrossSlotFailures,
-  runClusterProneSuccessCases,
-} = require("./helpers/cluster-prone");
+  caseFlow,
+  runBatch,
+  runOne,
+  runPubsubBlocking,
+  runSequence,
+  statusOf,
+} = require("./helpers/topology");
 
-helper.init(require.resolve("node-red"));
-
-// Reused verbatim for the Valkey cluster deployment (valkey-cluster-auth) — same bootstrap,
-// same ACL syntax, same ioredis.Cluster() client; only the underlying engine differs.
-const CLUSTER_DEPLOYMENTS = new Set(["cluster-auth", "valkey-cluster-auth"]);
-const describeCluster = CLUSTER_DEPLOYMENTS.has(process.env.REDIS_DEPLOYMENT)
+// The same spec runs against the Valkey cluster deployment (valkey-cluster-auth): same
+// bootstrap, same ACL syntax, same ioredis.Cluster() client.
+const describeCluster = ["cluster-auth", "valkey-cluster-auth"].includes(
+  process.env.REDIS_DEPLOYMENT
+)
   ? describe
   : describe.skip;
 
-function auth() {
-  return {
-    username: process.env.REDIS_USERNAME,
-    password: process.env.REDIS_PASSWORD,
-  };
-}
+const P = "test:t4:cluster:";
+const T = { timeout: 60_000 };
+const user = process.env.REDIS_USERNAME;
+
+const auth = () => ({ username: user, password: process.env.REDIS_PASSWORD });
 
 function clusterNodes() {
   return (process.env.REDIS_CLUSTER_NODES || "127.0.0.1:7000,127.0.0.1:7001")
     .split(",")
     .map((item) => {
       const [host, port] = item.split(":");
-      return Object.assign({ host, port: Number(port) }, auth());
+      return { host, port: Number(port), ...auth() };
     });
 }
 
-function clusterConfigNode() {
-  return {
-    id: "config1",
-    type: "redis-config",
-    name: "ClusterAuth",
-    options: JSON.stringify(clusterNodes()),
-    optionsType: "json",
-    cluster: true,
-  };
-}
+const config = () => ({
+  id: "config1",
+  type: "redis-config",
+  name: "ClusterAuth",
+  options: JSON.stringify(clusterNodes()),
+  optionsType: "json",
+  cluster: true,
+});
 
-function directCluster() {
-  return new Redis.Cluster(clusterNodes(), {
-    redisOptions: Object.assign(
-      {
-        connectTimeout: 1000,
-        maxRetriesPerRequest: 1,
-      },
-      auth()
-    ),
+const directCluster = () =>
+  new Redis.Cluster(clusterNodes(), {
+    redisOptions: { connectTimeout: 1000, maxRetriesPerRequest: 1, ...auth() },
     slotsRefreshTimeout: 2000,
   });
-}
 
-async function cleanupClusterKeys() {
-  const client = directCluster();
-  try {
-    await client.ping();
-    const masters = client.nodes("master");
-    for (const node of masters) {
-      const keys = await node.keys("test:cluster:*");
-      if (keys.length > 0) {
-        await Promise.all(keys.map((key) => node.del(key)));
-      }
-    }
-  } finally {
-    client.disconnect();
-  }
-}
-
-function commandFlow(defs) {
-  const flow = [clusterConfigNode()];
-  defs.forEach((def) => {
-    flow.push(commandNode(def.id, def.command));
-    flow.push(helperNode(def.id));
-  });
-  return flow;
-}
-
-async function loadScriptOnCluster(script) {
-  const client = directCluster();
-  try {
-    await client.ping();
-    const shas = await Promise.all(
-      client.nodes("master").map((node) => node.script("load", script))
-    );
-    return shas[0];
-  } finally {
-    client.disconnect();
-  }
-}
-
-async function runDirectClusterTransaction() {
-  const client = directCluster();
-  const txA = "test:cluster:{prone}:tx-a";
-  const txB = "test:cluster:{prone}:tx-b";
-  try {
-    await client.watch(txA, txB);
-    const res = await client.multi().set(txA, "direct-tx").get(txA).exec();
-    res.should.be.an.Array();
-    res[0][1].should.equal("OK");
-    res[1][1].should.equal("direct-tx");
-  } finally {
-    client.disconnect();
-  }
-}
+const luaNode = (fields) => ({ type: "redis-lua-script", block: false, keyval: 1, ...fields });
+const lib = (name, fn) =>
+  `#!lua name=${name}\nredis.register_function('${fn}', function(keys, args) redis.call('SET', keys[1], args[1]); return redis.call('GET', keys[1]) end)`;
 
 describeCluster("Redis Cluster auth deployment", () => {
-  beforeEach((t, done) => {
-    helper.startServer(done);
-  });
+  let nr;
+  let cluster;
+  let classes;
 
-  afterEach((t, done) => {
-    helper
-      .unload()
-      .then(cleanupClusterKeys)
-      .then(() => helper.stopServer(done))
-      .catch(done);
-  });
+  const cleanup = async () => {
+    for (const node of cluster.nodes("master")) {
+      const keys = await node.keys(`${P}*`);
+      for (const key of keys) {
+        await node.del(key);
+      }
+    }
+  };
 
-  it(
-    "runs Redis 7.2-compatible command coverage through redis-command",
-    { timeout: 20000 },
-    async () => {
-      await load(
-        helper,
-        redisNode,
-        commandFlow([
-          { id: "ping", command: "PING" },
-          { id: "acl", command: "ACL" },
-          { id: "set", command: "SET" },
-          { id: "get", command: "GET" },
-          { id: "del", command: "DEL" },
-          { id: "exists", command: "EXISTS" },
-          { id: "hset", command: "HSET" },
-          { id: "hgetall", command: "HGETALL" },
-          { id: "xadd", command: "XADD" },
-          { id: "xread", command: "XREAD" },
-          { id: "mset", command: "MSET" },
-          { id: "mget", command: "MGET" },
+  const ENV_NAME = "T4_CLUSTER_ENV_OPTS";
+
+  before(async () => {
+    // the Node-RED child inherits the environment: set the variable before it starts
+    process.env[ENV_NAME] = JSON.stringify(clusterNodes());
+    nr = await startNodeRed();
+    try {
+      cluster = directCluster();
+      await cluster.ping();
+      await cleanup();
+      // EVALSHA needs the script on every primary
+      const script =
+        "redis.call('SET', KEYS[1], ARGV[1]); redis.call('SET', KEYS[2], ARGV[1]); return {redis.call('GET', KEYS[1]), redis.call('GET', KEYS[2])}";
+      let scriptSha;
+      for (const node of cluster.nodes("master")) {
+        scriptSha = await node.script("load", script);
+      }
+      classes = routingClasses(P, { scriptSha });
+      await nr.deploy(
+        caseFlow(config(), [
+          ...authCases(user),
+          ...Object.values(classes).flat(),
+          ...crossSlotCases(P),
         ])
       );
-
-      const stringKey = "test:cluster:{basic}:string";
-      const otherKey = "test:cluster:{basic}:other";
-      const hashKey = "test:cluster:{basic}:hash";
-      const streamKey = "test:cluster:{basic}:stream";
-
-      (await invoke(helper, "ping")).should.equal("PONG");
-      (await invoke(helper, "acl", { payload: ["WHOAMI"] })).should.equal(
-        process.env.REDIS_USERNAME
-      );
-      (await invoke(helper, "set", { topic: stringKey, payload: "value" })).should.equal("OK");
-      (await invoke(helper, "get", { topic: stringKey })).should.equal("value");
-      (await invoke(helper, "exists", { payload: [stringKey, otherKey] })).should.equal(1);
-
-      (
-        await invoke(helper, "hset", {
-          topic: hashKey,
-          payload: ["field1", "value1", "field2", "value2"],
-        })
-      ).should.equal(2);
-      const hash = await invoke(helper, "hgetall", { topic: hashKey });
-      hash.should.containEql("field1");
-      hash.should.containEql("value1");
-
-      const streamId = await invoke(helper, "xadd", {
-        topic: streamKey,
-        payload: ["*", "field", "value"],
-      });
-      streamId.should.be.a.String();
-      const streamRead = await invoke(helper, "xread", {
-        payload: ["COUNT", "1", "STREAMS", streamKey, "0-0"],
-      });
-      streamRead.should.be.an.Array();
-      streamRead.length.should.equal(1);
-
-      (
-        await invoke(helper, "mset", {
-          payload: ["test:cluster:{multi}:one", "1", "test:cluster:{multi}:two", "2"],
-        })
-      ).should.equal("OK");
-      (
-        await invoke(helper, "mget", {
-          payload: ["test:cluster:{multi}:one", "test:cluster:{multi}:two"],
-        })
-      ).should.eql(["1", "2"]);
-
-      (
-        await invoke(helper, "del", {
-          payload: [stringKey, otherKey, hashKey, streamKey],
-        })
-      ).should.be.a.Number();
+    } catch (err) {
+      cluster?.disconnect();
+      await nr.stop();
+      throw err;
     }
-  );
-
-  it("fails cross-slot multi-key commands deliberately", { timeout: 20000 }, async () => {
-    await load(helper, redisNode, commandFlow([{ id: "mset", command: "MSET" }]));
-
-    const err = await expectError(helper, "mset", {
-      payload: ["test:cluster:{slot-a}:one", "1", "test:cluster:{slot-b}:two", "2"],
-    });
-    err.message.should.match(/CROSSSLOT|same slot/i);
   });
 
-  it("runs Redis 7.2 cluster-prone commands with same-slot keys", { timeout: 20000 }, async () => {
-    const script =
-      "redis.call('SET', KEYS[1], ARGV[1]); redis.call('SET', KEYS[2], ARGV[1]); return {redis.call('GET', KEYS[1]), redis.call('GET', KEYS[2])}";
-    const scriptSha = await loadScriptOnCluster(script);
-    await load(helper, redisNode, clusterProneFlow(clusterConfigNode()));
-
-    await runClusterProneSuccessCases(helper, {
-      prefix: "test:cluster",
-      scriptSha,
-      nodeTransaction: false,
-      selectSupported: false,
-    });
-    await runDirectClusterTransaction();
-  });
-
-  it(
-    "rejects Redis 7.2 cluster-prone commands with cross-slot keys",
-    { timeout: 20000 },
-    async () => {
-      const script = "return {KEYS[1], KEYS[2]}";
-      const scriptSha = await loadScriptOnCluster(script);
-      await load(helper, redisNode, clusterProneFlow(clusterConfigNode()));
-
-      await runClusterProneCrossSlotFailures(helper, {
-        prefix: "test:cluster",
-        scriptSha,
-      });
-    }
-  );
-
-  // SUNIONCARD/SDIFFCARD are Redis 8.10-only (this describe block's cluster-prone matrix
-  // above is deliberately kept at the Redis 7.2-compatible command surface), so they get
-  // their own same-slot/cross-slot coverage here, gated on this cluster actually having them
-  // — this spec also runs against the Valkey cluster deployment, which does not.
-  it(
-    "runs Redis 8.10 SUNIONCARD/SDIFFCARD with same-slot keys and rejects them cross-slot",
-    { timeout: 20000 },
-    async (t) => {
-      const probe = directCluster();
-      let supported;
-      try {
-        supported = (await probe.call("COMMAND", "INFO", "SUNIONCARD"))[0] !== null;
-      } finally {
-        probe.disconnect();
+  after(async () => {
+    delete process.env[ENV_NAME];
+    try {
+      if (cluster) {
+        await cleanup();
       }
+    } finally {
+      cluster?.disconnect();
+      await nr.stop();
+    }
+  });
+
+  it(
+    "redis-config's connection test reaches the cluster through its startup nodes",
+    T,
+    async () => {
+      const res = await nr.api("POST", "/redis-config/test", {
+        id: "config1",
+        cluster: true,
+        optionsType: "json",
+        options: JSON.stringify(clusterNodes()),
+      });
+      assert.equal(res.success, true);
+      assert.equal(res.response, "PONG");
+      assert.ok(res.durationMs < 11_000);
+    }
+  );
+
+  // Regression: an env variable that holds the startup-node array builds a cluster client even
+  // though the config's cluster flag is false.
+  it(
+    "redis-config's connection test builds a cluster client from an env startup-node array",
+    T,
+    async () => {
+      const res = await nr.api("POST", "/redis-config/test", {
+        id: "config1",
+        cluster: false,
+        optionsType: "env",
+        options: ENV_NAME,
+      });
+      assert.equal(res.success, true, JSON.stringify(res));
+      assert.equal(res.response, "PONG");
+    }
+  );
+
+  it("redis-command runs on the authenticated cluster connection", T, async () => {
+    await runBatch(nr, authCases(user));
+  });
+
+  for (const name of Object.keys(routingClasses(P))) {
+    it(`routes ${name} by key`, T, async () => {
+      await runSequence(nr, classes[name]);
+    });
+  }
+
+  it("a multi-key command across slots surfaces CROSSSLOT to a Catch node", T, async () => {
+    await runSequence(nr, crossSlotCases(P));
+  });
+
+  // SUNIONCARD/SDIFFCARD are Redis 8.10-only; this spec also runs against Valkey, which lacks
+  // them, so the case probes the cluster first.
+  it("Redis 8.10 SUNIONCARD/SDIFFCARD run in one slot and fail across slots", T, async (t) => {
+    const supported = (await cluster.call("COMMAND", "INFO", "SUNIONCARD"))[0] !== null;
+    if (!supported) {
+      t.skip();
+      return;
+    }
+    const a = `${P}{8-10}:set-a`;
+    const b = `${P}{8-10}:set-b`;
+    const crossA = `${P}{slot-a}:set-a`;
+    const crossB = `${P}{slot-b}:set-b`;
+    await cluster.sadd(a, "a", "b", "c");
+    await cluster.sadd(b, "b", "c", "d");
+    const cross = (id, command) => ({ id, command, payload: ["2", crossA, crossB], error: /./ });
+    const cases = [
+      {
+        id: "union",
+        command: "SUNIONCARD",
+        payload: ["2", a, b],
+        check: "assert.equal(msg.payload, 4);",
+      },
+      {
+        id: "union-limit",
+        command: "SUNIONCARD",
+        payload: ["2", a, b, "LIMIT", "2"],
+        check: "assert.equal(msg.payload, 2);",
+      },
+      {
+        id: "diff",
+        command: "SDIFFCARD",
+        payload: ["2", a, b],
+        check: "assert.equal(msg.payload, 1);",
+      },
+      cross("cross-union", "SUNIONCARD"),
+      cross("cross-diff", "SDIFFCARD"),
+    ];
+    await nr.deploy(caseFlow(config(), cases));
+    await runBatch(nr, cases);
+    for (const [id, command] of [
+      ["cross-union", "SUNIONCARD"],
+      ["cross-diff", "SDIFFCARD"],
+    ]) {
+      let serverError;
+      try {
+        await cluster.call(command, "2", crossA, crossB);
+      } catch (err) {
+        serverError = err;
+      }
+      assert.ok(serverError instanceof Error);
+      const surfaced = await runOne(
+        nr,
+        cases.find((c) => c.id === id)
+      );
+      // Node-RED's Catch node reports an Error as its toString()
+      assert.equal(surfaced.error.message, String(serverError));
+    }
+  });
+
+  // Redis 8.10 fixed FT.SEARCH ... LIMIT returning too many results in cluster mode over RESP3,
+  // the protocol this package negotiates. The index fans out to every shard, so the coordinator
+  // merge must still return exactly LIMIT results.
+  it(
+    "keeps FT.SEARCH's LIMIT count accurate over RESP3 across shards (Redis 8.10 fix)",
+    T,
+    async (t) => {
+      const supported = (await cluster.call("COMMAND", "INFO", "FT.ALIASLIST"))[0] !== null;
       if (!supported) {
         t.skip();
         return;
       }
-
-      await load(
-        helper,
-        redisNode,
-        commandFlow([
-          { id: "sadd", command: "SADD" },
-          { id: "sunioncard", command: "SUNIONCARD" },
-          { id: "sdiffcard", command: "SDIFFCARD" },
-        ])
+      const index = `${P}ftlimitidx`;
+      await cluster.call(
+        "FT.CREATE",
+        index,
+        "ON",
+        "HASH",
+        "PREFIX",
+        "1",
+        `${P}ftdoc:`,
+        "SCHEMA",
+        "title",
+        "TEXT"
       );
-
-      const setA = "test:cluster:{8-10}:set-a";
-      const setB = "test:cluster:{8-10}:set-b";
-      await invoke(helper, "sadd", { topic: setA, payload: ["a", "b", "c"] });
-      await invoke(helper, "sadd", { topic: setB, payload: ["b", "c", "d"] });
-
-      (await invoke(helper, "sunioncard", { payload: ["2", setA, setB] })).should.equal(4);
-      (
-        await invoke(helper, "sunioncard", { payload: ["2", setA, setB, "LIMIT", "2"] })
-      ).should.equal(2);
-      (await invoke(helper, "sdiffcard", { payload: ["2", setA, setB] })).should.equal(1);
-
-      const crossA = "test:cluster:{slot-a}:set-a";
-      const crossB = "test:cluster:{slot-b}:set-b";
-      const direct = directCluster();
-      try {
-        for (const [id, command] of [
-          ["sunioncard", "SUNIONCARD"],
-          ["sdiffcard", "SDIFFCARD"],
-        ]) {
-          const surfaced = await expectError(helper, id, { payload: ["2", crossA, crossB] });
-          let serverError;
-          try {
-            await direct.call(command, "2", crossA, crossB);
-          } catch (err) {
-            serverError = err;
-          }
-          (serverError instanceof Error).should.equal(true);
-          surfaced.message.should.equal(serverError.message);
-        }
-      } finally {
-        direct.disconnect();
-      }
-    }
-  );
-
-  // Redis 8.10 fixed FT.SEARCH ... LIMIT returning too many results in cluster mode over
-  // RESP3 (the protocol this package negotiates by default since the ioredis v6 upgrade).
-  // This guards that fix at this package's own protocol boundary: FT.CREATE fans an index
-  // out to every shard automatically, so data spread across both masters' slots still needs
-  // its coordinator-merged reply capped at exactly LIMIT, not once per shard.
-  it(
-    "keeps FT.SEARCH's LIMIT count accurate over RESP3 across cluster shards (Redis 8.10 fix)",
-    { timeout: 20000 },
-    async (t) => {
-      const probe = directCluster();
-      let supported;
-      try {
-        supported = (await probe.call("COMMAND", "INFO", "FT.ALIASLIST"))[0] !== null;
-      } finally {
-        probe.disconnect();
-      }
-      if (!supported) {
-        t.skip();
-        return;
-      }
-
-      await load(
-        helper,
-        redisNode,
-        commandFlow([
-          { id: "ftcreate", command: "FT.CREATE" },
-          { id: "hset", command: "HSET" },
-          { id: "ftsearch", command: "FT.SEARCH" },
-          { id: "ftdrop", command: "FT.DROPINDEX" },
-        ])
-      );
-
-      const indexName = "test:cluster:ftlimitidx";
-      const prefix = "test:cluster:ftdoc:";
-      await invoke(helper, "ftcreate", {
-        payload: [indexName, "ON", "HASH", "PREFIX", "1", prefix, "SCHEMA", "title", "TEXT"],
-      });
       try {
         for (let i = 0; i < 12; i++) {
-          await invoke(helper, "hset", {
-            topic: `${prefix}${i}`,
-            payload: ["title", "hello world"],
-          });
+          await cluster.hset(`${P}ftdoc:${i}`, "title", "hello world");
         }
-
-        const result = await invoke(helper, "ftsearch", {
-          payload: [indexName, "hello", "LIMIT", "0", "5"],
-        });
-        // Every RESP3 map in the reply is flattened to [key, value, key, value, ...] by
-        // ioredis's default legacy reply mapping (FT.SEARCH has no dedicated transformer).
-        const totalResults = result[result.indexOf("total_results") + 1];
-        const results = result[result.indexOf("results") + 1];
-        totalResults.should.equal(12);
-        results.length.should.equal(5);
+        // ioredis's legacy reply mapping flattens every RESP3 map to [key, value, ...].
+        const search = {
+          id: "ftsearch",
+          command: "FT.SEARCH",
+          payload: [index, "hello", "LIMIT", "0", "5"],
+          check: `assert.equal(msg.payload[msg.payload.indexOf("total_results") + 1], 12);
+assert.equal(msg.payload[msg.payload.indexOf("results") + 1].length, 5);`,
+        };
+        await nr.deploy(caseFlow(config(), [search]));
+        await runSequence(nr, [search]);
       } finally {
-        await invoke(helper, "ftdrop", { payload: [indexName] });
+        await cluster.call("FT.DROPINDEX", index);
       }
     }
   );
 
-  it("supports pub/sub and blocking list input nodes", { timeout: 20000 }, async () => {
-    const channel = "test:cluster:pubsub";
-    const listKey = "test:cluster:{blocking}:list";
-    const flow = [
-      clusterConfigNode(),
-      {
-        id: "sub",
-        type: "redis-in",
-        server: "config1",
-        command: "subscribe",
-        topic: channel,
-        obj: false,
-        timeout: 0,
-        groupname: "",
-        consumername: "",
-        wires: [["sub-helper"]],
-      },
-      { id: "sub-helper", type: "helper" },
-      {
-        id: "pop",
-        type: "redis-in",
-        server: "config1",
-        command: "blpop",
-        topic: listKey,
-        obj: false,
-        timeout: 2,
-        groupname: "",
-        consumername: "",
-        wires: [["pop-helper"]],
-      },
-      { id: "pop-helper", type: "helper" },
-      {
-        id: "pub-out",
-        type: "redis-out",
-        server: "config1",
-        command: "publish",
-        topic: channel,
-        obj: false,
-        wires: [],
-      },
+  it("redis-in subscribes and runs a blocking list read on the cluster", T, async () => {
+    const channel = `${P}pubsub`;
+    const listKey = `${P}{blocking}:list`;
+    await runPubsubBlocking(nr, config(), {
+      channel,
+      listKey,
+      push: () => cluster.rpush(listKey, "queued"),
+    });
+  });
+
+  it("redis-in batch drain sends the follow-up pop to the key's slot", T, async () => {
+    // keyPrefix cannot be set here: a cluster redis-config takes only startup nodes.
+    const rows = [
+      ["blpop", (k, i) => cluster.rpush(k, String(i)), (n) => ({ payload: String(n) })],
+      [
+        "bzpopmin",
+        (k, i) => cluster.zadd(k, i, String(i)),
+        (n) => ({ payload: { member: String(n), score: n } }),
+      ],
     ];
-
-    await load(helper, redisNode, flow);
-
-    const subMessage = new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("pub/sub timed out")), 7000);
-      helper.getNode("sub-helper").once("input", (msg) => {
-        clearTimeout(timer);
-        resolve(msg);
+    // MONITOR on every primary: the counted pop must reach the primary that owns the key
+    const seen = [];
+    const bus = new EventEmitter();
+    const monitors = [];
+    for (const master of cluster.nodes("master")) {
+      const monitor = await master.duplicate().monitor();
+      monitors.push(monitor);
+      monitor.on("monitor", (time, args) => {
+        seen.push(args.map(String));
+        bus.emit("record");
       });
-    });
-    const pubsubClient = directCluster();
-    try {
-      await waitForSubscription(pubsubClient, channel);
-    } finally {
-      pubsubClient.disconnect();
     }
-    helper.getNode("pub-out").receive({ payload: "hello" });
-    const received = await subMessage;
-    received.topic.should.equal(channel);
-    received.payload.should.equal("hello");
-
-    const popMessage = new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("blpop timed out")), 7000);
-      helper.getNode("pop-helper").once("input", (msg) => {
-        clearTimeout(timer);
-        resolve(msg);
-      });
-    });
-    const cluster = directCluster();
-    await waitForBlockedCommand(cluster, "blpop");
-    await cluster.rpush(listKey, "queued");
-    cluster.disconnect();
-    const popped = await popMessage;
-    popped.topic.should.equal(listKey);
-    popped.payload.should.equal("queued");
+    const nodes = [];
+    for (const [command, add, shape] of rows) {
+      const key = `${P}{drain}:${command}`;
+      await cluster.del(key);
+      for (let i = 0; i < 5; i++) {
+        await add(key, i);
+      }
+      const want = Array.from({ length: 5 }, (_, n) => ({ topic: key, ...shape(n) }));
+      nodes.push(
+        {
+          id: `d-${command}`,
+          type: "redis-in",
+          server: "config1",
+          command,
+          topic: key,
+          obj: false,
+          timeout: 0,
+          drain: "batch",
+          batchsize: 3,
+          groupname: "",
+          consumername: "",
+          wires: [[`chk-${command}`]],
+        },
+        {
+          id: `chk-${command}`,
+          type: "function",
+          outputs: 1,
+          libs: [],
+          func: `const want = ${JSON.stringify(want)};
+const n = context.get("n") || 0;
+const got = { topic: msg.topic, payload: msg.payload };
+if (JSON.stringify(got) !== JSON.stringify(want[n])) {
+  return { payload: { ok: false, detail: "#" + n + " got " + JSON.stringify(got) } };
+}
+context.set("n", n + 1);
+return n === 4 ? { payload: { ok: true } } : null;`,
+          wires: [[`out-${command}`]],
+        },
+        debug(`out-${command}`)
+      );
+    }
+    try {
+      await nr.deploy([config(), ...flow(nodes)]);
+      for (const [command] of rows) {
+        const hit = await nr.waitFor("debug", (d) => d.id === `out-${command}`);
+        assert.deepEqual(hit.data.msg.payload, { ok: true }, command);
+      }
+      // 5 items, batch 3: two counted follow-ups with count 2 (it takes 2, then the last 1)
+      const live = on(bus, "record", { signal: AbortSignal.timeout(15_000) });
+      try {
+        const followUps = (name, key) =>
+          seen.filter((args) => args[0] === name && args[1] === key && args[2] === "2");
+        for (const [name, command] of [
+          ["lpop", "blpop"],
+          ["zpopmin", "bzpopmin"],
+        ]) {
+          const key = `${P}{drain}:${command}`;
+          while (followUps(name, key).length < 2) {
+            await live.next();
+          }
+          assert.equal(followUps(name, key).length, 2, `${command}: counted ${name} calls`);
+        }
+      } finally {
+        await live.return();
+      }
+    } finally {
+      for (const monitor of monitors) {
+        monitor.disconnect();
+      }
+    }
   });
 
   it(
-    "runs same-slot Lua scripts and falls back after SCRIPT FLUSH",
-    { timeout: 20000 },
+    "redis-lua-script runs scripts, functions and block mode, and recovers from SCRIPT FLUSH",
+    T,
     async () => {
-      const unstoredFunc = [
-        "redis.call('SET', KEYS[1], ARGV[1])",
-        "redis.call('INCRBY', KEYS[2], ARGV[2])",
-        "redis.call('ZADD', KEYS[3], ARGV[3], ARGV[4])",
-        "return {redis.call('GET', KEYS[1]), redis.call('GET', KEYS[2]), redis.call('ZRANGE', KEYS[3], 0, -1)[1]}",
-      ].join("\n");
-      const storedFunc = "return redis.call('INCR', KEYS[1])";
-      const flow = [
-        clusterConfigNode(),
+      const k = (name) => `${P}{lua}:${name}`;
+      const cases = [
         {
-          id: "lua-node",
-          type: "redis-lua-script",
-          server: "config1",
-          name: "cluster-lua",
-          keyval: 3,
-          func: unstoredFunc,
-          stored: false,
-          block: false,
-          wires: [["lua-helper"]],
+          id: "unstored",
+          node: luaNode({
+            keyval: 3,
+            stored: false,
+            func: [
+              "redis.call('SET', KEYS[1], ARGV[1])",
+              "redis.call('INCRBY', KEYS[2], ARGV[2])",
+              "redis.call('ZADD', KEYS[3], ARGV[3], ARGV[4])",
+              "return {redis.call('GET', KEYS[1]), redis.call('GET', KEYS[2]), redis.call('ZRANGE', KEYS[3], 0, -1)[1]}",
+            ].join("\n"),
+          }),
+          payload: [k("value"), k("counter"), k("zset"), "payload", "2", "10", "member"],
+          check: `same(msg.payload, ["payload", "2", "member"]);`,
         },
-        helperNode("lua"),
         {
-          id: "stored-node",
-          type: "redis-lua-script",
-          server: "config1",
-          name: "cluster-stored-lua",
-          keyval: 1,
-          func: storedFunc,
-          stored: true,
-          block: false,
-          wires: [["stored-helper"]],
+          id: "stored",
+          node: luaNode({ stored: true, func: "return redis.call('INCR', KEYS[1])" }),
+          payload: [k("stored-counter")],
+          check: "assert.equal(typeof msg.payload, 'number');",
         },
-        helperNode("stored"),
+        {
+          id: "fn",
+          node: luaNode({
+            mode: "function",
+            readonly: false,
+            func: lib("t4clusterlib", "t4clusterfn"),
+            fname: "t4clusterfn",
+          }),
+          payload: [k("fn"), "fn-value"],
+          check: `assert.equal(msg.payload, "fn-value");`,
+        },
+        {
+          id: "ro",
+          node: luaNode({
+            mode: "script",
+            readonly: true,
+            stored: false,
+            func: "return redis.call('GET', KEYS[1])",
+          }),
+          payload: [k("ro")],
+          check: `assert.equal(msg.payload, "ro-value");`,
+        },
+        {
+          id: "blk-script",
+          node: luaNode({
+            mode: "script",
+            readonly: false,
+            stored: false,
+            block: true,
+            func: "redis.call('SET', KEYS[1], ARGV[1]); return redis.call('GET', KEYS[1])",
+          }),
+          payload: [k("blk"), "s-value"],
+          check: `assert.equal(msg.payload, "s-value");`,
+        },
+        {
+          id: "blk-fn",
+          node: luaNode({
+            mode: "function",
+            readonly: false,
+            block: true,
+            func: lib("t4blockclusterlib", "t4blockclusterfn"),
+            fname: "t4blockclusterfn",
+          }),
+          payload: [k("blkfn"), "f-value"],
+          check: `assert.equal(msg.payload, "f-value");`,
+        },
       ];
-
-      await load(helper, redisNode, flow);
-
-      const result = await invoke(helper, "lua", {
-        payload: [
-          "test:cluster:{lua}:value",
-          "test:cluster:{lua}:counter",
-          "test:cluster:{lua}:zset",
-          "payload",
-          "2",
-          "10",
-          "member",
-        ],
-      });
-      result.should.eql(["payload", "2", "member"]);
-
-      const storedNode = helper.getNode("stored-node");
-      await waitForNodeProp(storedNode, "sha1");
-      (
-        await invoke(helper, "stored", {
-          payload: ["test:cluster:{lua}:stored-counter"],
-        })
-      ).should.equal(1);
-
-      const cluster = directCluster();
-      try {
-        await Promise.all(cluster.nodes("master").map((node) => node.script("flush")));
-      } finally {
-        cluster.disconnect();
+      await cluster.set(k("ro"), "ro-value");
+      await nr.deploy(caseFlow(config(), cases));
+      await statusOf(nr, "stored", "script loaded");
+      await statusOf(nr, "fn", "library loaded");
+      await statusOf(nr, "blk-fn", "library loaded");
+      await runSequence(nr, cases.slice(0, 2));
+      assert.equal(await cluster.get(k("stored-counter")), "1");
+      // every cached script is gone: the next run takes the NOSCRIPT recovery path
+      for (const node of cluster.nodes("master")) {
+        await node.script("flush");
       }
-
-      (
-        await invoke(helper, "stored", {
-          payload: ["test:cluster:{lua}:stored-counter"],
-        })
-      ).should.equal(2);
-    }
-  );
-
-  it(
-    "runs same-slot FCALL and read-only EVAL through the function/RO models",
-    { timeout: 20000 },
-    async () => {
-      const lib = [
-        "#!lua name=clusterlib",
-        "redis.register_function('clusterfn', function(keys, args) redis.call('SET', keys[1], args[1]); return redis.call('GET', keys[1]) end)",
-      ].join("\n");
-      const flow = [
-        clusterConfigNode(),
-        {
-          id: "fn-node",
-          type: "redis-lua-script",
-          server: "config1",
-          name: "cluster-fn",
-          mode: "function",
-          readonly: false,
-          keyval: 1,
-          func: lib,
-          fname: "clusterfn",
-          block: false,
-          wires: [["fn-helper"]],
-        },
-        helperNode("fn"),
-        {
-          id: "ro-node",
-          type: "redis-lua-script",
-          server: "config1",
-          name: "cluster-ro",
-          mode: "script",
-          readonly: true,
-          stored: false,
-          keyval: 1,
-          func: "return redis.call('GET', KEYS[1])",
-          block: false,
-          wires: [["ro-helper"]],
-        },
-        helperNode("ro"),
-      ];
-
-      await load(helper, redisNode, flow);
-
-      const fnNode = helper.getNode("fn-node");
-      await waitForNodeProp(fnNode, "libname");
-      (await invoke(helper, "fn", { payload: ["test:cluster:{lua}:fn", "fn-value"] })).should.equal(
-        "fn-value"
-      );
-
-      const cluster = directCluster();
-      try {
-        await cluster.set("test:cluster:{lua}:ro", "ro-value");
-      } finally {
-        cluster.disconnect();
+      await runSequence(nr, cases.slice(1, 2));
+      assert.equal(await cluster.get(k("stored-counter")), "2");
+      await runSequence(nr, cases.slice(2));
+      // FUNCTION LOAD reached every primary, so an FCALL routed to any shard resolves
+      for (const master of cluster.nodes("master")) {
+        const libs = await master.function("list", "libraryname", "t4clusterlib");
+        assert.equal(libs.length, 1, `library on ${master.options.port}`);
       }
-      (await invoke(helper, "ro", { payload: ["test:cluster:{lua}:ro"] })).should.equal("ro-value");
     }
   );
 
-  it(
-    "runs block-mode (dedicated connection) Script and Function on the cluster",
-    { timeout: 20000 },
-    async () => {
-      // Execution-level coverage only: the server-side dedicated-connection proof
-      // (CLIENT LIST counting by connectionName) lives in scripting_commands_spec
-      // and the sentinel spec — the cluster config path cannot carry an ioredis
-      // connectionName, and the block/shared connection keying in RedisLua is
-      // topology-independent.
-      const lib = [
-        "#!lua name=blockclusterlib",
-        "redis.register_function('blockclusterfn', function(keys, args) redis.call('SET', keys[1], args[1]); return redis.call('GET', keys[1]) end)",
-      ].join("\n");
-      const flow = [
-        clusterConfigNode(),
+  it("the library load fails at once when one primary rejects and another stalls", T, async () => {
+    const [rejecting, stalling] = cluster.nodes("master");
+    // FUNCTION LOAD is node-local: deny it on one primary, and pause writes on the other.
+    await rejecting.call("ACL", "SETUSER", user, "-function|load");
+    await stalling.call("CLIENT", "PAUSE", "10000", "WRITE");
+    try {
+      const cases = [
         {
-          id: "blk-script-node",
-          type: "redis-lua-script",
-          server: "config1",
-          name: "cluster-block-script",
-          mode: "script",
-          readonly: false,
-          stored: false,
-          keyval: 1,
-          func: "redis.call('SET', KEYS[1], ARGV[1]); return redis.call('GET', KEYS[1])",
-          block: true,
-          wires: [["blk-script-helper"]],
+          id: "failfast",
+          node: luaNode({
+            mode: "function",
+            readonly: false,
+            keyval: 0,
+            func: lib("t4failfastlib", "t4failfastfn"),
+            fname: "t4failfastfn",
+          }),
         },
-        helperNode("blk-script"),
-        {
-          id: "blk-fn-node",
-          type: "redis-lua-script",
-          server: "config1",
-          name: "cluster-block-fn",
-          mode: "function",
-          readonly: false,
-          keyval: 1,
-          func: lib,
-          fname: "blockclusterfn",
-          block: true,
-          wires: [["blk-fn-helper"]],
-        },
-        helperNode("blk-fn"),
       ];
-
-      await load(helper, redisNode, flow);
-
-      (
-        await invoke(helper, "blk-script", { payload: ["test:cluster:{lua}:blk", "s-value"] })
-      ).should.equal("s-value");
-
-      const fnNode = helper.getNode("blk-fn-node");
-      await waitForNodeProp(fnNode, "libname");
-      (
-        await invoke(helper, "blk-fn", { payload: ["test:cluster:{lua}:blkfn", "f-value"] })
-      ).should.equal("f-value");
+      await nr.deploy(caseFlow(config(), cases));
+      // the stalled primary would hold the load for 10 s; the rejection ends it first
+      await statusOf(nr, "failfast", "library not loaded", { ms: 5000 });
+    } finally {
+      await stalling.call("CLIENT", "UNPAUSE");
+      await rejecting.call("ACL", "SETUSER", user, "+function|load");
     }
-  );
+  });
 });

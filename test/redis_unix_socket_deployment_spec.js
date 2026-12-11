@@ -1,97 +1,113 @@
 "use strict";
 
-// Proves the redis-config Unix socket transport (added in the Single-mode Transport
-// selector) end-to-end against a real Redis process with TCP disabled entirely: the
-// config-node connection test succeeds, and a normal redis-command round-trip works over the
-// socket path. The socket file itself lives in a host directory created and removed by
+// Proves the redis-config Unix socket transport (the Single-mode Transport selector)
+// end-to-end against a real Redis process with TCP disabled entirely, on the real Node-RED
+// harness: the config-node connection test succeeds and a redis-command round trip works over
+// the socket. The socket file lives in a host directory created and removed by
 // scripts/run-deployment-tests.js for this one deployment (single-unix); only
 // REDIS_UNIX_SOCKET_PATH is read here.
-
 const { describe, it, before, after } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const Redis = require("ioredis");
-const helper = require("node-red-node-test-helper");
-const redisNode = require("../redis.js");
-const { commandNode, helperNode, invoke, load } = require("./helpers/topology");
+const { startNodeRed } = require("./helpers/node-red");
+const { caseFlow, runSequence } = require("./helpers/topology");
 
-helper.init(require.resolve("node-red"));
+// Only the single-unix deployment has the socket; elsewhere the options would be {} and every
+// case would silently run over TCP.
+const socketPath = process.env.REDIS_UNIX_SOCKET_PATH;
+const describeUnix =
+  process.env.REDIS_DEPLOYMENT === "single-unix" && socketPath
+    ? describe
+    : (name, fn) =>
+        describe.skip(
+          `${name} (needs REDIS_DEPLOYMENT=single-unix and REDIS_UNIX_SOCKET_PATH)`,
+          fn
+        );
 
-function unixSocketOptions() {
-  return { path: process.env.REDIS_UNIX_SOCKET_PATH };
-}
+const P = "test:t4:unix:";
+const CONN_NAME = "t4-unix";
+const options = () => ({ path: process.env.REDIS_UNIX_SOCKET_PATH });
+const config = {
+  id: "config1",
+  type: "redis-config",
+  name: "Local",
+  options: JSON.stringify({ ...options(), connectionName: CONN_NAME }),
+  optionsType: "json",
+  cluster: false,
+};
 
-// test/helpers/cleanup.js connects over TCP, which this deployment disables entirely
-// (port 0); clean up the one namespaced test key directly over the same Unix socket instead.
-async function cleanupUnixSocketKeys(pattern) {
-  const client = new Redis(unixSocketOptions());
-  try {
-    const keys = await client.keys(pattern);
-    if (keys.length > 0) {
-      await client.del(keys);
-    }
-  } finally {
-    client.disconnect();
-  }
-}
+const cases = [
+  {
+    id: "set",
+    command: "SET",
+    topic: `${P}string`,
+    payload: "value",
+    check: `assert.equal(msg.payload, "OK");`,
+  },
+  { id: "get", command: "GET", topic: `${P}string`, check: `assert.equal(msg.payload, "value");` },
+];
 
-function unixConfigNode(id = "config1", name = "Local") {
-  return {
-    id,
-    type: "redis-config",
-    name,
-    options: JSON.stringify(unixSocketOptions()),
-    optionsType: "json",
-    cluster: false,
-  };
-}
+describeUnix("Unix socket transport (TCP disabled)", () => {
+  let nr;
+  let client;
 
-describe("Unix socket transport (TCP disabled)", () => {
   before(async () => {
-    await new Promise((resolve, reject) =>
-      helper.startServer((err) => (err ? reject(err) : resolve()))
-    );
-    await load(helper, redisNode, [
-      unixConfigNode(),
-      commandNode("set", "SET"),
-      helperNode("set"),
-      commandNode("get", "GET"),
-      helperNode("get"),
-    ]);
+    assert.ok(fs.statSync(socketPath).isSocket(), `${socketPath} is not a Unix socket`);
+    nr = await startNodeRed();
+    try {
+      client = new Redis(options());
+      await nr.deploy(caseFlow(config, cases));
+    } catch (err) {
+      client?.disconnect();
+      await nr.stop();
+      throw err;
+    }
   });
 
   after(async () => {
-    await helper.unload();
-    await helper.stopServer();
-    await cleanupUnixSocketKeys("test:unixsocket:*");
+    try {
+      // the TCP helpers cannot reach this deployment: clean up over the socket
+      for (const key of await client.keys(`${P}*`)) {
+        await client.del(key);
+      }
+    } finally {
+      client.disconnect();
+      await nr.stop();
+    }
   });
 
   it(
     "redis-config's connection test succeeds over a Unix socket path",
-    { timeout: 10000 },
+    { timeout: 30_000 },
     async () => {
-      const res = await helper
-        .request()
-        .post("/redis-config/test")
-        .send({
-          id: "config1",
-          cluster: false,
-          optionsType: "json",
-          options: JSON.stringify(unixSocketOptions()),
-        })
-        .expect(200);
-
-      res.body.success.should.equal(true);
-      res.body.response.should.equal("PONG");
-      res.body.message.should.match(/PING -> PONG/);
+      const res = await nr.api("POST", "/redis-config/test", {
+        id: "config1",
+        cluster: false,
+        optionsType: "json",
+        options: JSON.stringify(options()),
+      });
+      assert.equal(res.success, true);
+      assert.equal(res.response, "PONG");
+      assert.match(res.message, /PING -> PONG/);
     }
   );
 
   it(
-    "runs normal redis-command traffic over the socket with no TCP port involved",
-    { timeout: 10000 },
+    "runs redis-command traffic over the socket with no TCP port involved",
+    { timeout: 30_000 },
     async () => {
-      const key = "test:unixsocket:string";
-      (await invoke(helper, "set", { topic: key, payload: "value" })).should.equal("OK");
-      (await invoke(helper, "get", { topic: key })).should.equal("value");
+      await runSequence(nr, cases);
+      // server side: the node's named connection is on the socket
+      const named = (await client.client("list"))
+        .split("\n")
+        .filter((line) => line.includes(` name=${CONN_NAME} `));
+      assert.ok(named.length >= 1, "the node opened no connection");
+      // the container sees the socket at its own path: the U flag marks a Unix socket client
+      for (const line of named) {
+        assert.match(line, /\saddr=\/\S+\.sock:0\s/, line);
+        assert.match(line, /\sflags=\w*U/, line);
+      }
     }
   );
 });

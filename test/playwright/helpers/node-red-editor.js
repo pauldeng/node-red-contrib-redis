@@ -1,47 +1,8 @@
 "use strict";
 
-const fs = require("fs");
-const http = require("http");
-const os = require("os");
-const path = require("path");
-const { spawn } = require("child_process");
-
-const ROOT = path.resolve(__dirname, "../../..");
-const NODE_RED = path.join(ROOT, "node_modules", ".bin", "node-red");
-
-function getFreePort() {
-  return new Promise((resolve, reject) => {
-    const server = http.createServer();
-    server.listen(0, "127.0.0.1", () => {
-      const port = server.address().port;
-      server.close(() => resolve(port));
-    });
-    server.on("error", reject);
-  });
-}
-
-function waitForHttp(url, timeoutMs = 30000) {
-  const deadline = Date.now() + timeoutMs;
-  return new Promise((resolve, reject) => {
-    function attempt() {
-      const req = http.get(url, (res) => {
-        res.resume();
-        resolve();
-      });
-      req.on("error", (err) => {
-        if (Date.now() > deadline) {
-          reject(err);
-        } else {
-          setTimeout(attempt, 250);
-        }
-      });
-      req.setTimeout(1000, () => {
-        req.destroy();
-      });
-    }
-    attempt();
-  });
-}
+const fs = require("node:fs/promises");
+const path = require("node:path");
+const { startNodeRed: startHarness } = require("../../helpers/node-red");
 
 function baseFlow(options) {
   return [
@@ -111,94 +72,53 @@ function baseFlow(options) {
   ];
 }
 
-function writeSettings(userDir) {
-  const settingsPath = path.join(userDir, "settings.js");
-  const settings = `
-"use strict";
+// Harness of each started Node-RED by origin, so deploy(page) can wait for the runtime's own
+// deploy notification (a /comms event) instead of reading the editor's state in a loop.
+const harnesses = new Map();
 
-module.exports = {
-  flowFile: "flows.json",
-  userDir: ${JSON.stringify(userDir)},
-  nodesDir: [${JSON.stringify(ROOT)}],
-  credentialSecret: "playwright-secret",
-  editorTheme: {
-    tours: false,
-    projects: { enabled: false },
-    palette: { editable: false }
-  },
-  logging: {
-    console: {
-      level: "warn",
-      metrics: false,
-      audit: false
-    }
-  }
-};
-`;
-  fs.writeFileSync(settingsPath, settings);
-  return settingsPath;
-}
-
+// Starts a Node-RED through the shared harness (test/helpers/node-red.js) and deploys the base
+// flow. `url` ends with a slash. The harness's own deadlines and SIGTERM stop replace the old
+// port polling and kill timers.
 async function startNodeRed(initialOptions) {
-  const userDir = fs.mkdtempSync(path.join(os.tmpdir(), "node-red-contrib-redis-pw-"));
-  fs.mkdirSync(path.join(userDir, "lib", "functions"), { recursive: true });
-  fs.writeFileSync(
-    path.join(userDir, "flows.json"),
-    JSON.stringify(baseFlow(initialOptions), null, 2)
-  );
-  fs.writeFileSync(path.join(userDir, "flows_cred.json"), "{}");
-  const settingsPath = writeSettings(userDir);
-  const port = await getFreePort();
-  const child = spawn(
-    NODE_RED,
-    ["--settings", settingsPath, "--userDir", userDir, "--port", String(port), "--no-telemetry"],
-    {
-      cwd: ROOT,
-      env: process.env,
-      stdio: ["ignore", "pipe", "pipe"],
-    }
-  );
-  const output = [];
-  child.stdout.on("data", (chunk) => output.push(chunk.toString()));
-  child.stderr.on("data", (chunk) => output.push(chunk.toString()));
-
-  let stopped = false;
-  const stop = async () => {
-    if (stopped) {
-      return;
-    }
-    stopped = true;
-    await new Promise((resolve) => {
-      child.once("exit", resolve);
-      child.kill("SIGINT");
-      setTimeout(() => child.kill("SIGTERM"), 3000);
-      setTimeout(() => child.kill("SIGKILL"), 6000);
-    });
-    fs.rmSync(userDir, { recursive: true, force: true });
-  };
-
+  const nr = await startHarness({
+    settings: {
+      credentialSecret: "playwright-secret",
+      editorTheme: { tours: false, projects: { enabled: false }, palette: { editable: false } },
+    },
+  });
   try {
-    await waitForHttp(`http://127.0.0.1:${port}/`);
+    await fs.mkdir(path.join(nr.userDir, "lib", "functions"), { recursive: true });
+    await nr.deploy(baseFlow(initialOptions));
   } catch (err) {
-    await stop();
-    throw new Error(`Node-RED did not start: ${err.message}\n${output.join("")}`);
+    try {
+      await nr.stop();
+    } catch {
+      // the startup error is the one to report
+    }
+    throw err;
   }
-
+  harnesses.set(nr.base, nr);
   return {
-    url: `http://127.0.0.1:${port}/`,
-    userDir,
-    output,
-    stop,
+    url: `${nr.base}/`,
+    userDir: nr.userDir,
+    stop: async () => {
+      harnesses.delete(nr.base);
+      await nr.stop();
+    },
   };
 }
 
 async function openEditor(page, url) {
   await page.goto(url);
-  await page.waitForFunction(() => window.RED && RED.nodes && RED.editor && RED.comms);
-  await page.waitForFunction(
-    () => RED.nodes.node("redis-ping") && RED.nodes.node("redis-config-1")
-  );
+  // The workspace tab of the flow exists once the editor has loaded and imported the flows.
+  await page.locator("#red-ui-tab-flow1").waitFor();
   await page.waitForSelector("#red-ui-header-button-deploy", { state: "visible" });
+  const loaded = await page.evaluate(
+    () => !!(window.RED && RED.editor && RED.comms && RED.nodes.node("redis-ping"))
+  );
+  if (!loaded) {
+    throw new Error("the editor loaded without the test flow");
+  }
 }
 
 async function openRedisConfig(page) {
@@ -214,12 +134,16 @@ async function saveConfigDialog(page) {
   await page.locator("#node-config-dialog-edit-form").waitFor({ state: "hidden" });
 }
 
+// Done when the runtime has restarted the flows and announced the new revision over /comms.
 async function deploy(page) {
+  const nr = harnesses.get(new URL(page.url()).origin);
+  const cursor = nr.mark();
   await page.evaluate(() => {
     RED.nodes.dirty(true);
   });
   await page.locator("#red-ui-header-button-deploy").click();
-  await page.waitForFunction(() => !RED.nodes.dirty());
+  await nr.waitFor("log", (l) => /Started (flows|modified)/.test(l), { after: cursor });
+  await nr.waitFor("deploy", () => true, { after: cursor });
 }
 
 async function clearDebug(page) {
@@ -238,15 +162,10 @@ async function injectPing(page) {
 }
 
 async function expectDebugPong(page) {
-  await page.waitForFunction(
-    () => {
-      return Array.from(
-        document.querySelectorAll(".red-ui-debug-msg .red-ui-debug-msg-payload")
-      ).some((el) => /PONG/.test(el.textContent || ""));
-    },
-    null,
-    { timeout: 10000 }
-  );
+  await page
+    .locator(".red-ui-debug-msg .red-ui-debug-msg-payload", { hasText: /PONG/ })
+    .first()
+    .waitFor({ timeout: 10000 });
 }
 
 async function setSelectValue(page, selector, value) {

@@ -1,123 +1,120 @@
 # Node Guide
 
-This guide explains the branch-specific behavior of each node type and where to extend it safely.
+This guide describes the behavior of each node type. It also shows where to extend each node safely.
 
 ## `redis-config`
 
 Purpose:
 
-- store Redis options
-- select cluster mode
+- Store the Redis options.
+- Select the cluster mode.
 
 Key implementation points:
 
-- editor uses typedInput for `options`
-- runtime evaluates `options` using `optionsType`
-- env-string values are verified, then parsed as JSON when possible
-- cluster mode constructs `new Redis.Cluster(options)`
-- parsed option arrays are treated as Redis Cluster startup-node lists even if the
-  saved UI mode flag is stale from a previous JSON single-node configuration
-- cluster startup-node `username`/`password` values are also passed as ioredis
-  `redisOptions` so discovered cluster nodes authenticate correctly
-- `dnsLookupStrategy: "identity"` on a cluster startup node enables identity DNS lookup
-  and TLS for AWS MemoryDB/ElastiCache-style configuration endpoints
-- the editor Test connection button posts the current form values to a runtime admin
-  endpoint, creates a temporary client, connects, runs `PING`, expects `PONG`, and
-  disconnects with `QUIT` without adding the client to the shared connection pool
-- saved environment-variable connection configs reopen on the ConnString tab with the
-  variable name selected; saved JSON configs reopen on the Connection tab
-- while environment-variable connection options are selected, the Connection tab is
-  read-only and becomes editable again when JSON is selected
-- Single mode has a **Transport** selector (TCP, the default, or Unix socket), scoped to
-  Single only — not offered for Cluster, Sentinel, or alongside TLS. Unix socket serializes
-  as `{path, username?, password?, db?}`; switching back to TCP drops the saved `path`
-  because ioredis gives `path` precedence over `host`/`port`. No runtime or saved-flow schema
-  change was needed — ioredis already accepts `{path: "..."}` in `new Redis(options)`.
-  `cleanKnownSingleKeys` in `redis.html` now also strips `path` and `family` so a transport
-  switch never leaves a stale key behind. A non-empty path is required before testing or
-  saving; an absolute path is recommended but not enforced — a relative path is a soft warning,
-  not an error. Existing TCP `family` options are retained when the editor opens or the
-  transport is temporarily toggled, but are excluded from Unix socket options
-- the editor help text's "Unix socket setup" entry covers enabling `unixsocket`/
-  `unixsocketperm` on the Redis/Valkey server and sharing the socket path into a container
-  via a bind mount — read that before writing anything Unix-socket-related here or in
-  `docs/TESTING.md`, so the server-side setup story stays in one place
+- The editor uses typedInput for `options`.
+- The runtime evaluates `options` with `optionsType`.
+- The runtime verifies an env-string value. Then it parses the value as JSON if it can.
+- In cluster mode, the runtime calls `new Redis.Cluster(options)`.
+- The runtime treats a parsed option array as a list of Redis Cluster startup nodes. This applies also when the saved mode flag of the UI is old, from a JSON single-node configuration.
+- The runtime also passes the `username` and `password` values of a cluster startup node as ioredis `redisOptions`. Discovered cluster nodes then authenticate correctly.
+- `dnsLookupStrategy: "identity"` on a cluster startup node enables identity DNS lookup and TLS. Use it for AWS MemoryDB and ElastiCache configuration endpoints.
+- The Test connection button in the editor posts the current form values to an admin endpoint of the runtime. The endpoint creates a temporary client, connects, runs `PING` and expects `PONG`. Then it disconnects with `QUIT`. It does not add the client to the shared connection pool.
+- The Test connection route sends only an allowlisted diagnostic: `success`, `code`, a fixed `message`, `response` (`"PONG"`), `roleVerified` (Sentinel), `durationMs` and `events` (names and times). It does not send the options, the error text or a stack. Its log line names the options source as `[env]` or `inline JSON`.
+- The route answers in 10 s or less. It caps the ioredis timeouts, disables retries and closes the client at the deadline. A Sentinel test sends `ROLE` and fails if the role is not the expected role.
+- If `enableOfflineQueue` is `false` and the options have no `maintNotifications` value, the client builder sets `maintNotifications: "disabled"` (`withMaintNotificationsCompat` in `lib/connections.js`). This keeps the 3.x behavior on ioredis 6.1. A value that the user sets always wins.
+- The editor opens a saved environment-variable config on the ConnString tab with the variable name selected. It opens a saved JSON config on the Connection tab.
+- When an environment variable supplies the connection options, the Connection tab is read-only. It is editable again when you select JSON.
+- Single mode has a **Transport** selector with the options TCP (default) and Unix socket. The selector applies to Single mode only. It is not available for Cluster, for Sentinel or with TLS.
+- Unix socket transport saves the options as `{path, username?, password?, db?}`. When you select TCP again, the editor removes the saved `path`, because ioredis gives `path` precedence over `host` and `port`.
+- The Unix socket transport needs no change to the runtime or to the saved-flow schema. ioredis accepts `{path: "..."}` in `new Redis(options)`.
+- `cleanKnownSingleKeys` in `resources/redis-editor.js` also removes `path` and `family`. A transport switch then leaves no old key.
+- A non-empty path is necessary before you test or save. The editor recommends an absolute path, but it does not enforce it. A relative path causes a soft warning, not an error.
+- The editor keeps a current `family` option for TCP when it opens or when you toggle the transport. It excludes `family` from the Unix socket options.
+- The "Unix socket" section in the editor help text describes two tasks. The first task is to enable `unixsocket` and `unixsocketperm` on the Redis or Valkey server. The second task is to put the socket path in a container with a bind mount. Before you write on Unix sockets here or in `docs/TESTING.md`, read this section. The server-side setup is then in one place only.
 
 Safe changes:
 
 - clearer help text
 - stricter validation
-- better examples for JSON/env input
+- better examples for JSON and env input
 
 Be careful with:
 
 - `optionsType`
-- env parsing
-- cluster option shape
-- never commit cloud Redis endpoints or credentials in tests, examples, or docs
+- how the node parses env values
+- the cluster option shape
+
+Do not commit cloud Redis endpoints or credentials in tests, examples or docs.
 
 Secret storage:
 
-- in JSON mode, passwords are extracted into a `text`-type `secrets` credential (encrypted,
-  out of `flows.json`) and merged back into `options` at runtime (`mergeSecrets`) and on editor
-  load; `extractSecrets` (editor-only) strips them on save. The `mergeSecrets` copies in
-  `redis.js` and `redis.html` must stay in sync
-- a legacy password still embedded in `options` keeps working (merge is a no-op without a
-  credential) and migrates to the credential when the config is reopened and saved
-- `env` mode is untouched — the secret stays in the environment
+- In JSON mode, the editor extracts the passwords into a `text`-type `secrets` credential. The credential is encrypted and is not in `flows.json`. The runtime merges the passwords back into `options` (`mergeSecrets`). The editor merges them on load. `extractSecrets` (editor only) removes them when you save.
+- The two `mergeSecrets` copies in `lib/args.js` and `resources/redis-editor.js` must stay the same.
+- A legacy password that is in `options` continues to work, because the merge makes no change without a credential. It moves to the credential when you reopen and save the config.
+- Secret extraction does not change `env` mode. The secret stays in the environment.
 
 ## `redis-in`
 
 Purpose:
 
-- receive values from Redis or blocking Redis commands
+- Receive values from Redis or from blocking Redis commands.
 
 Current command families:
 
-- list blocking pops
-- sorted-set blocking pops
+- blocking list pops
+- blocking sorted-set pops
 - `subscribe`
 - `psubscribe`
 - `xreadgroup`
 
 Message patterns:
 
-- pub/sub emits `topic` and `payload`
-- pattern subscriptions also emit `pattern`
-- blocking pops emit Redis key as `topic`
-- `xreadgroup` emits `stream`, `messageId`, and `payload`
-- `xreadgroup` Topic is `<stream-key>:<id>`, split at the _final_ colon (stream IDs can
-  never contain one), so the stream key itself may contain colons; a Topic with no colon,
-  an empty stream key, or an empty id is a configuration error (`node.error`, red status)
+- Pub/sub sends `topic` and `payload`.
+- Pattern subscriptions also send `pattern`.
+- Blocking pops send the Redis key as `topic`.
+- `xreadgroup` sends `stream`, `messageId` and `payload`.
+- The `xreadgroup` Topic is `<stream-key>:<id>`. The node splits it at the _final_ colon, because a stream ID does not contain a colon. The stream key can contain colons.
+- A Topic with no colon, an empty stream key or an empty id is a configuration error (`node.error`, red status).
 
-Payload handling:
+Payload rules:
 
-- when `obj` is true, JSON or field-object parsing is attempted
-- when parsing fails, raw values are forwarded
-- `xreadgroup` returns an object map when `obj` is true, otherwise a flat field/value array
+- If `obj` is true, the node tries to parse JSON or field objects.
+- If the parse fails, the node sends the raw values.
+- If `obj` is true, `xreadgroup` returns an object map. If `obj` is false, it returns a flat field and value array.
+
+Drain mode (blocking pops only):
+
+- The config fields are `drain` (`"single"` or `"batch"`, default `"single"`) and `batchsize` (integer from 2 to 1000, default 100). A saved flow without them behaves as `"single"`.
+- In `single` mode, the node sends one blocking command for each item.
+- In `batch` mode, the node sends the item. Then it takes up to `batchsize - 1` more items from the same key with one non-blocking call (`lpop`, `rpop`, `zpopmin` or `zpopmax` with a count). It sends them in pop order. Then it blocks again.
+- The node sends the first item at once. The follow-up call uses `node.topic`. It does not use the key in the reply, because that key has the ioredis `keyPrefix`.
+- A full batch costs two round trips. A single item costs one extra call.
+- The follow-up call needs ACL permission for `LPOP`, `RPOP`, `ZPOPMIN` and `ZPOPMAX`. `LPOP` and `RPOP` with a count need Redis 6.2 or later. Valkey supports them.
+- If a follow-up call fails, the node logs `redis-in <command> follow-up <POP> error, retrying` and keeps the retry status. The node resets the status only after a follow-up call succeeds. An idle timeout does not reset it.
+- `LPOP` and `RPOP` with a count reply with an array, or `null` for an empty list.
+- `ZPOPMIN` and `ZPOPMAX` with a count reply with `[]` when the set is empty. Under legacy mapping, the reply is a flat `[member, score, ...]` array. Under `replyMapping: "resp3"`, the reply is a nested `[[member, score], ...]` array. The node accepts both (ioredis 6.1.1).
+- The batch is out of Redis before the node sends it. If the process crashes, if the node closes or if a follow-up reply is lost, the popped items are lost. In `single` mode, the risk is one item.
+- After a reconnect, ioredis can send an unanswered pop again. A lost reply can then lose its items without a warning.
+- An invalid `batchsize` is a configuration error (`node.error`, red `invalid batch size` status, no connection).
 
 Recovery:
 
-- blocking loops (blpop/brpop/bzpop/xreadgroup) retry every error with capped backoff
-  (250ms→5s, jitter) and keep running; only node close stops them
-- retries log via `node.warn` and show a yellow `retrying` status; a persistent failure
-  (e.g. WRONGTYPE) stays visible instead of stopping silently
-- pub/sub is unaffected — ioredis re-subscribes automatically after reconnect
-- the very first `subscribe`/`psubscribe` waits for the client's `ready` event before
-  issuing the command (immediately if already `ready`); this keeps behavior identical
-  whether or not the config sets ioredis's `enableOfflineQueue: false`, which otherwise
-  rejects a command sent before `ready` instead of queuing it. A `lazyConnect` client is
-  started explicitly before that wait. Every reconnect after this first one is still
-  covered by ioredis's own re-subscription.
+- The blocking loops (blpop, brpop, bzpop, xreadgroup) retry every error with a capped backoff (250 ms to 5 s, with jitter). They continue to run. Only a node close stops them.
+- Each retry logs with `node.warn` and shows a yellow `retrying` status. A persistent failure (for example WRONGTYPE) stays visible and does not stop the node without a message.
+- Pub/sub is not affected. ioredis subscribes again after a reconnect.
+- The first `subscribe` or `psubscribe` waits for the `ready` event of the client before it sends the command. If the client is `ready`, it does not wait.
+- This wait gives the same behavior when the config sets the ioredis option `enableOfflineQueue: false`. With that option, ioredis rejects a command that it receives before `ready`. If you do not set it, ioredis queues the command.
+- The node starts a `lazyConnect` client explicitly before the wait.
+- ioredis subscribes again after each reconnect that follows the first connection.
 
 Shutdown rules:
 
-- always remove listeners
-- always clear status
-- force disconnect for blocking shutdown
-- cancel any pending retry backoff on close
+- Always remove the listeners.
+- Always clear the status.
+- Use a forced disconnect for blocking shutdown.
+- When the node closes, cancel any active retry backoff.
 
-Read before editing:
+Before you edit, read these files:
 
 - `../test/redis_in_spec.js`
 - `../test/redis_status_spec.js`
@@ -126,27 +123,27 @@ Read before editing:
 
 Purpose:
 
-- write focused values to Redis
+- Write focused values to Redis.
 
-Branch-specific payload shaping:
+Payload format:
 
 - `xadd`
-  - object payload becomes flattened field/value pairs
-  - array payload is passed through
-  - primitive payload is wrapped as `["value", String(payload)]`
+  - An object payload becomes flat field and value pairs.
+  - The node passes an array payload through.
+  - The node wraps a primitive payload as `["value", String(payload)]`.
 - `zadd`
-  - object payload expects `{ score, member }`
-  - array payload supports flat `[score, member, ...]`
-  - object members are JSON-stringified when `obj` is true
-- list push operations accept plain or JSON-stringified payloads depending on `obj`
+  - An object payload must be `{ score, member }`.
+  - An array payload can be a flat `[score, member, ...]` array.
+  - If `obj` is true, the node converts object members to JSON strings.
+- List push operations accept plain payloads or JSON-string payloads, as `obj` sets.
 
-Error handling:
+Error behavior:
 
-- the write is awaited; `done()` resolves only after Redis acknowledges it
-- a failed write calls `done(err)`, so the message reaches a `catch` node and is marked errored
-- no write is fire-and-forget, so a failure cannot become an unhandled promise rejection
+- The node waits for the write. `done()` resolves only after Redis acknowledges the write.
+- If a write fails, the node calls `done(err)`. The message then reaches a `catch` node and has the errored mark.
+- No write is fire-and-forget, so a failure cannot become an unhandled promise rejection.
 
-Read before editing:
+Before you edit, read this file:
 
 - `../test/redis_out_spec.js`
 
@@ -154,96 +151,78 @@ Read before editing:
 
 Purpose:
 
-- run generic Redis commands and return the result in `msg.payload`
+- Run generic Redis commands and return the result in `msg.payload`.
 
 Behavior:
 
-- `msg.topic` overrides the configured topic/key
-- `msg.payload` overrides static params when provided
-- static params come from JSON typedInput
-- `block` forces a dedicated connection id and force-disconnects it on shutdown so an
-  indefinitely blocked command cannot delay redeploy
-- non-blocking (shared) connections are pooled by the config node's **id** (`n.server`),
-  never its display name — two config nodes with the same name (the default is `"Local"`)
-  point at independent clients
+- `msg.topic` overrides the configured topic or key.
+- When a message has `msg.payload`, it overrides the static params.
+- The JSON typedInput supplies the static params.
+- `block` forces a dedicated connection id. On shutdown, the node disconnects it by force. A command that blocks for an indefinite time then cannot delay a redeploy.
+- Non-blocking (shared) connections use the **id** of the config node (`n.server`) as the pool key. They do not use the display name. Two config nodes that have the same name with the default name `"Local"` use independent clients.
 
-`msg.payload` explicit-argument rules — `msg.payload` is treated as explicit only when
-`!== undefined && !== null`:
+`msg.payload` is an explicit argument only when `!== undefined && !== null`. This table shows the rules:
 
-| `msg.payload`                        | Historical behavior                                                                                               | Current behavior                                                                              |
-| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `0`, `false`, `""`                   | dropped (`if (msg.payload)` truthiness bug); fell back to static Params or a bare/topic-only call                 | sent as the literal argument                                                                  |
-| a truthy number (e.g. `5`) or `true` | silently ignored (the dispatch `switch` had no `number`/`boolean` case); also fell back to a bare/topic-only call | sent as the literal argument                                                                  |
-| non-empty array                      | spread as arguments                                                                                               | unchanged                                                                                     |
-| non-empty plain object               | passed as one argument so ioredis's per-command transforms apply (e.g. `HSET`/`MSET` field-value mapping)         | unchanged                                                                                     |
-| empty array `[]`                     | truthy but failed the `length > 0` check, so it silently suppressed Params and contributed zero extra arguments   | unchanged — still an explicit zero-argument payload                                           |
-| empty object `{}`                    | same as `[]`: suppressed Params, zero extra arguments                                                             | unchanged — still an explicit zero-argument payload; never stringified to `"[object Object]"` |
-| `undefined`, `null`, or absent       | falls back to configured static Params                                                                            | unchanged                                                                                     |
+| `msg.payload`                               | Historical behavior                                                                                                                        | Current behavior                                                                                           |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| `0`, `false`, `""`                          | dropped (`if (msg.payload)` truthiness bug). The node fell back to static Params or a bare or topic-only call                              | sent as the literal argument                                                                               |
+| a truthy number (for example `5`) or `true` | ignored without a message because the dispatch `switch` had no `number` or `boolean` case. The node fell back to a bare or topic-only call | sent as the literal argument                                                                               |
+| non-empty array                             | spread as arguments                                                                                                                        | unchanged                                                                                                  |
+| non-empty plain object                      | passed as one argument so the command transforms of ioredis apply (for example `HSET` and `MSET` field-value pairs)                        | unchanged                                                                                                  |
+| empty array `[]`                            | truthy but failed the `length > 0` check, so it suppressed Params without a message and contributed zero extra arguments                   | unchanged. It stays an explicit zero-argument payload                                                      |
+| empty object `{}`                           | same as `[]`. It suppressed Params and added zero extra arguments                                                                          | unchanged. It stays an explicit zero-argument payload. The node does not convert it to `"[object Object]"` |
+| `undefined`, `null`, or absent              | falls back to configured static Params                                                                                                     | unchanged                                                                                                  |
 
-Malformed static Params (invalid JSON) now report `done(err)`/`node.error` instead of
-silently degrading to a bare/topic-only call.
+If the static Params contain invalid JSON, the node reports the error through `done(err)`. Before, it changed to a bare or topic-only call without a message.
 
-Static Params contract (used only when `msg.payload` is absent, `undefined`, or `null`):
-Params is JSON, evaluated with `JSON.parse`, and the parsed value decides the argument
-shape — a saved array expands into multiple arguments (the normal multi-argument form); a
-saved string, number, or boolean is a single argument, including falsy `0`, `false`, and
-`""`; a saved `null` contributes no static argument at all (ioredis would otherwise
-stringify a raw `null` into a literal empty-string argument on the wire — `null` keeps its
-historical meaning of "nothing configured" instead).
+Static Params contract. The node uses the static Params only when `msg.payload` is absent, `undefined` or `null`. Params is JSON that the node evaluates with `JSON.parse`. The parsed value sets the argument shape:
 
-The object-field/value argument transform for **HSET**/**MSET**/**HMSET**/**MSETNX**, and the
-legacy flat-array reply shape for **HRANDFIELD** `WITHVALUES`, **VSIM** `WITHSCORES`,
-**XREAD**, **XREADGROUP**, and the ten ioredis "sorted-set pair" commands (`ZDIFF`, `ZINTER`,
-`ZPOPMAX`, `ZPOPMIN`, `ZUNION`, `ZRANDMEMBER`, `ZRANGE`, `ZRANGEBYSCORE`, `ZREVRANGE`,
-`ZREVRANGEBYSCORE`), all apply regardless of the saved command's case — ioredis only
-registers these argument/reply transforms under the exact lowercase spelling, so this node
-normalizes dispatch for those eighteen command names only (`CASE_SENSITIVE_TRANSFORM_COMMANDS`
-in `redis.js`); every other command (including **HGETALL**, whose case-sensitive reply
-transformer this node deliberately bypasses, returning a flat array instead of an object) is
-sent with whatever case was saved.
+- A saved array expands into many arguments (the normal multi-argument form).
+- A saved string, number or boolean is one argument. This includes the falsy values `0`, `false` and `""`.
+- A saved `null` gives no static argument. The node does not send it, because ioredis converts a raw `null` to an empty-string argument on the wire. `null` continues to mean "no configuration".
 
-The **Command** field is a free-text input backed by a `<datalist>` of suggestions derived
-from the Redis 8.10 command catalog (retired RedisAI/RedisGraph/RedisGears entries removed;
-administrative, replication, connection-lifecycle, and destructive commands such as
-`FLUSHALL`, `SHUTDOWN`, `QUIT`, `FT.DROPINDEX`, and `BACKUP` are deliberately not suggested —
-see the `DATALIST_EXCLUSIONS` list in `../test/redis_8_10_commands_spec.js` for the exact,
-reasoned set, mostly identified by the server's own `@admin`/`@dangerous` ACL categories).
-It still accepts any command name, suggested or not — including newer Redis commands
-(`INCREX`, `XNACK`, `HIMPORT`, `LMOVEM`/`BLMOVEM`, `SUNIONCARD`/`SDIFFCARD`, the Array family
-`AR*`, Vector Sets `V*`) and bundled-module commands (`JSON.*`, `BF.*`, `CF.*`, `CMS.*`,
-`TOPK.*`, `TDIGEST.*`, `TS.*`, `FT.ALIASLIST`) — via the same generic `client.call(command,
-...)` dispatch. `redis_8_10_commands_spec.js` also runs a full-coverage check against a live
-Redis 8.10's `COMMAND LIST` (every supported command is either suggested or in the exclusion
-list, and nothing suggested is unsupported); a cheap no-Redis spot check of representative
-entries lives in `redis_lua_ui_spec.js`.
+Some commands have an argument transform or a reply transform in ioredis:
 
-Redis 8.10 adds a seventh element to each **SLOWLOG GET** entry: the original command's total
-argument count. Redis may truncate the argument array stored in the fourth element, so the new
-count can be larger than that array. `redis-command` passes the server reply through unchanged;
-older Redis versions continue returning their native six-element entries.
+- the object-field and value argument transform for **HSET**, **MSET**, **HMSET** and **MSETNX**
+- the legacy reply shape for **HRANDFIELD** `WITHVALUES`, **VSIM** `WITHSCORES`, **XREAD** and **XREADGROUP**
+- the legacy reply shape for the ten "sorted-set pair" commands of ioredis (`ZDIFF`, `ZINTER`, `ZPOPMAX`, `ZPOPMIN`, `ZUNION`, `ZRANDMEMBER`, `ZRANGE`, `ZRANGEBYSCORE`, `ZREVRANGE`, `ZREVRANGEBYSCORE`)
+
+These transforms apply for any letter case of the saved command. ioredis registers them only under the exact lowercase name. The node therefore changes the dispatch to lowercase for these eighteen command names only (`CASE_SENSITIVE_TRANSFORM_COMMANDS` in `lib/args.js`). The node sends every other command with the saved case. This includes **HGETALL**. The node bypasses the case-sensitive reply transformer of **HGETALL** on purpose, and returns a flat array instead of an object.
+
+The **Command** field is a free-text input with a `<datalist>` of suggestions. The suggestions are from the command catalog of Redis 8.10. The catalog does not include the retired RedisAI, RedisGraph and RedisGears entries.
+
+The datalist does not suggest administrative, replication, connection-lifecycle and destructive commands. Examples are `FLUSHALL`, `SHUTDOWN`, `QUIT`, `FT.DROPINDEX` and `BACKUP`. For the exact set and the reasons, see the `DATALIST_EXCLUSIONS` list in `../test/redis_command_datalist_spec.js`. Most of these commands have the `@admin` or `@dangerous` ACL category of the server.
+
+The field accepts any command name, also a name that the datalist does not suggest. This includes:
+
+- newer Redis commands (`INCREX`, `XNACK`, `HIMPORT`, `LMOVEM`, `BLMOVEM`, `SUNIONCARD`, `SDIFFCARD`, the Array family `AR*`, Vector Sets `V*`)
+- bundled-module commands (`JSON.*`, `BF.*`, `CF.*`, `CMS.*`, `TOPK.*`, `TDIGEST.*`, `TS.*`, `FT.ALIASLIST`)
+
+The node sends them with the same generic `client.call(command, ...)` dispatch. `redis_command_datalist_spec.js` runs a full-coverage check against `COMMAND LIST` of a live Redis 8.10. The datalist suggests each supported command, or the exclusion list contains it. The datalist suggests no unsupported command. The array is in `../resources/redis-editor.js`. A Playwright test checks that the editor renders exactly that array.
+
+Redis 8.10 adds a seventh element to each **SLOWLOG GET** entry. This element is the total argument count of the original command. Redis can truncate the argument array in the fourth element, so the new count can be larger than that array. `redis-command` passes the server reply through without a change. Older Redis versions return their native six-element entries.
 
 Use this node for:
 
-- commands not modeled by `redis-out`
+- commands that `redis-out` does not model
 - Redis modules and advanced commands
-- stream command coverage already exercised in tests
-- `FUNCTION` and `SCRIPT` management subcommands (LOAD, LIST, FLUSH, EXISTS, KILL, …);
-  the `redis-lua-script` node only executes
+- stream commands that the tests exercise
+- the `FUNCTION` and `SCRIPT` management subcommands (LOAD, LIST, FLUSH, EXISTS, KILL, and others). The `redis-lua-script` node only runs code.
 
-Read before editing:
+Before you edit, read these files:
 
 - `../test/redis_command_spec.js`
-- `../test/redis_8_10_commands_spec.js`
-- `../test/stream_commands_spec.js`
+- `../test/redis_command_datalist_spec.js`
+- `../test/redis_command_matrix_server_spec.js`
 - `../test/redis_status_spec.js`
 
 ## `redis-lua-script`
 
 Purpose:
 
-- execute Lua scripts against Redis
+- Run Lua scripts against Redis.
 
-Behavior (command resolved from `mode` + `stored` + `readonly`):
+Behavior. The node resolves the command from `mode`, `stored` and `readonly`:
 
 | mode     | stored | readonly | on ready                | on input     | recovery                                   |
 | -------- | ------ | -------- | ----------------------- | ------------ | ------------------------------------------ |
@@ -254,83 +233,70 @@ Behavior (command resolved from `mode` + `stored` + `readonly`):
 | function | n/a    | no       | `FUNCTION LOAD REPLACE` | `FCALL`      | "function not found" → reload → retry once |
 | function | n/a    | yes      | `FUNCTION LOAD REPLACE` | `FCALL_RO`   | "function not found" → reload → retry once |
 
-- Function mode treats the editor as a Redis Functions library source (`#!lua name=…`);
-  the node `FUNCTION LOAD REPLACE`s it on every connection `ready`, on all masters in
-  cluster mode, so an `FCALL` routed to any shard can resolve. An empty library source in
-  Function mode is a configuration error.
-- This node is execution-only. `FUNCTION *` and `SCRIPT *` management subcommands stay in
-  `redis-command`.
+- In Function mode, the editor holds the source of a Redis Functions library (`#!lua name=…`). The node sends `FUNCTION LOAD REPLACE` on each connection `ready`. In cluster mode it sends the command to all masters, so an `FCALL` that goes to any shard can resolve. An empty library source in Function mode is a configuration error.
+- This node only runs code. The `FUNCTION *` and `SCRIPT *` management subcommands stay in `redis-command`.
 
-Input expectations:
+Input rules:
 
-- if `keyval > 0`, `msg.payload` must be an array
-- if `keyval` is 0: omit `payload` (or pass `null` / `[]`) for zero `ARGV`; an array
-  expands into `ARGV` entries; a scalar or `Buffer` is one `ARGV`; a plain object is
-  rejected (`Payload is not Array`) instead of being coerced to `"[object Object]"`
-- result is always returned in `msg.payload`
+- If `keyval > 0`, `msg.payload` must be an array.
+- If `keyval` is 0, omit `payload` or send `null` or `[]` for zero `ARGV`. An array expands into `ARGV` entries. A scalar or a `Buffer` is one `ARGV`. The node rejects a plain object (`Payload is not Array`). It does not convert the object to `"[object Object]"`.
+- The result is always in `msg.payload`.
 
 Critical editor behaviors:
 
-- library type must remain `lua`
-- extension must remain `.lua`
-- checkbox metadata for `stored` and `block` must use explicit get/set handling
-- `mode` uses get/set so Open Library re-applies field visibility; `fname` is mandatory in
-  Function mode (editor `validate` + runtime fail-fast)
-- switching a pristine node (untouched starter content) to Function mode seeds a working
-  `#!lua name=…` + `redis.register_function` template and pre-fills the function name;
-  user-edited code is never replaced
+- The library type must stay `lua`.
+- The extension must stay `.lua`.
+- The checkbox metadata for `stored` and `block` must use explicit get and set functions.
+- `mode` uses get and set, so Open Library applies the field visibility again.
+- `fname` is necessary in Function mode. The editor `validate` function and a fail-fast check in the runtime enforce it.
+- If an unchanged starter node changes to Function mode, the editor adds a valid `#!lua name=…` and `redis.register_function` template. It also sets the function name. The editor does not replace code that the user edited.
 
-Read before editing:
+Before you edit, read these files:
 
-- `../test/redis_lua_ui_spec.js`
+- `../test/playwright/redis-editor.spec.js` (Lua editor and Library save/open)
 - `../test/redis_status_spec.js`
 
 ## `redis-instance`
 
 Purpose:
 
-- place a live Redis client into Node-RED context
+- Put a live Redis client into Node-RED context.
 
 Behavior:
 
-- stores the client under `flow` or `global` context based on configuration
-  (the editor offers only these two; the runtime does `this.context()[node.location]`,
-  and there is no `node` accessor on `this.context()`)
-- clears the stored reference on close
-- shares most lifecycle expectations with other nodes
+- The node stores the client in the `flow` context or the `global` context, as the configuration sets. The editor offers only these two values. The runtime uses `this.context()[node.location]`. `this.context()` has no `node` accessor.
+- The node clears the stored reference when it closes.
+- The node has the same lifecycle rules as the other nodes, in most cases.
 
 Use cases:
 
 - advanced Function-node logic
-- custom Redis calls not modeled by built-in nodes
+- custom Redis calls that the built-in nodes do not model
 
 Be careful with:
 
-- context location names
-- topic/key used as the context key
-- close cleanup
+- the names of the context locations
+- the topic or key that is the context key
+- the cleanup on close
 
 ## Editor guidance
 
 Node icon (`icons/redis-logo.png`):
 
-- the workspace renders **SVG icons at the full 30px box** but scales raster icons to
-  ≤20px and centers them — so the icon must stay a high-resolution PNG (512px) to match
-  the palette's look; the vector source lives at `docs/assets/redis-logo.svg`
-- never place a same-named `.svg` next to the `.png` in `icons/` — Node-RED serves the
-  SVG in preference, silently reintroducing the oversized workspace icon
+- The workspace shows **SVG icons in the full 30 px box**. It scales raster icons to 20 px or less and centers them. The icon must therefore stay a high-resolution PNG (512 px) to match the look of the palette. The vector source is `docs/assets/redis-logo.svg`.
+- Do not put an `.svg` file with the same name next to the `.png` in `icons/`. Node-RED serves the SVG first. The oversized workspace icon then returns without a message.
 
-When adding fields in `redis.html`:
+When you add fields in `redis.html`:
 
-- use stable `defaults` names
-- add validation in the editor when possible
-- keep runtime fallback validation too
-- update help text for new fields
-- verify typedInput wiring and hidden type fields
+- Use stable `defaults` names.
+- Where possible, add validation in the editor.
+- Keep the runtime fallback validation.
+- Update the help text for new fields.
+- Verify the typedInput setup and the hidden type fields.
 
 ## Example flows
 
-Use existing example flows as the first source of user-facing patterns:
+Use the current example flows as the first source of user patterns:
 
 - list queue
 - priority queue
@@ -339,7 +305,7 @@ Use existing example flows as the first source of user-facing patterns:
 - set/get
 - Lua script
 - Redis Functions (`FCALL`)
-- `FUNCTION`/`SCRIPT` management via `redis-command`
+- `FUNCTION` and `SCRIPT` management through `redis-command`
 - streams
 
-If a new feature is hard to discover, add or update one example flow.
+If a new feature is hard to find, add or update one example flow.

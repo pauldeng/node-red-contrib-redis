@@ -1,21 +1,26 @@
 services:
   redis-noauth:
-    image: ${REDIS_STANDALONE_IMAGE:-redis:latest}
+    image: redis:8.12.2
     command:
       - redis-server
       - --bind
       - 0.0.0.0
       - --protected-mode
-      - "no"
+      - no
       - --save
       - ""
       - --appendonly
-      - "no"
+      - no
     ports:
       - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD-SHELL", '[ "$$(redis-cli ping)" = PONG ]']
+      interval: 1s
+      timeout: 3s
+      retries: 60
 
   redis-auth:
-    image: ${REDIS_STANDALONE_IMAGE:-redis:latest}
+    image: redis:8.12.2
     command:
       - redis-server
       - /usr/local/etc/redis/redis.conf
@@ -23,9 +28,18 @@ services:
       - "127.0.0.1:6380:6379"
     volumes:
       - ./redis-auth.conf:/usr/local/etc/redis/redis.conf:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          '[ "$$(redis-cli --user node_red -a node-red-pass --no-auth-warning ping)" = PONG ]',
+        ]
+      interval: 1s
+      timeout: 3s
+      retries: 60
 
   redis-7000:
-    image: ${REDIS_TOPOLOGY_IMAGE:-redis:latest}
+    image: redis:8.12.2
     network_mode: host
     command:
       - redis-server
@@ -33,9 +47,18 @@ services:
     volumes:
       - ./redis-7000.conf:/usr/local/etc/redis/redis.conf:ro
       - redis-7000-data:/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          '[ "$$(redis-cli -p 7000 --user node_red -a node-red-pass --no-auth-warning ping)" = PONG ]',
+        ]
+      interval: 1s
+      timeout: 3s
+      retries: 60
 
   redis-7001:
-    image: ${REDIS_TOPOLOGY_IMAGE:-redis:latest}
+    image: redis:8.12.2
     network_mode: host
     command:
       - redis-server
@@ -43,29 +66,51 @@ services:
     volumes:
       - ./redis-7001.conf:/usr/local/etc/redis/redis.conf:ro
       - redis-7001-data:/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          '[ "$$(redis-cli -p 7001 --user node_red -a node-red-pass --no-auth-warning ping)" = PONG ]',
+        ]
+      interval: 1s
+      timeout: 3s
+      retries: 60
 
+  # One-shot slot assignment: `docker compose run --rm cluster-init`; exit code is the result.
   cluster-init:
-    image: ${REDIS_TOPOLOGY_IMAGE:-redis:latest}
+    image: redis:8.12.2
+    profiles: ["cluster-init"]
     network_mode: host
     depends_on:
-      - redis-7000
-      - redis-7001
+      redis-7000:
+        condition: service_healthy
+      redis-7001:
+        condition: service_healthy
     entrypoint:
       - /bin/sh
       - -c
-      - |
-        set -eu
-        until redis-cli -h 127.0.0.1 -p 7000 --user node_red -a node-red-pass --no-auth-warning PING >/dev/null 2>&1; do sleep 0.2; done
-        until redis-cli -h 127.0.0.1 -p 7001 --user node_red -a node-red-pass --no-auth-warning PING >/dev/null 2>&1; do sleep 0.2; done
-        redis-cli -h 127.0.0.1 -p 7000 --user node_red -a node-red-pass --no-auth-warning CLUSTER MEET 127.0.0.1 7001 >/dev/null 2>&1 || true
-        redis-cli -h 127.0.0.1 -p 7000 --user node_red -a node-red-pass --no-auth-warning CLUSTER ADDSLOTSRANGE 0 8191 >/dev/null 2>&1 || true
-        redis-cli -h 127.0.0.1 -p 7001 --user node_red -a node-red-pass --no-auth-warning CLUSTER ADDSLOTSRANGE 8192 16383 >/dev/null 2>&1 || true
-        if timeout 40 sh -c 'until redis-cli -h 127.0.0.1 -p 7000 --user node_red -a node-red-pass --no-auth-warning CLUSTER INFO | grep -q "cluster_state:ok"; do sleep 0.5; done'; then
-          exit 0
-        fi
-        redis-cli -h 127.0.0.1 -p 7000 --user node_red -a node-red-pass --no-auth-warning CLUSTER INFO
-        exit 1
+      - "set -eu\ncli() { p=$$1; shift; redis-cli -p \"$$p\" --user node_red -a node-red-pass --no-auth-warning \"$$@\"; }\nok() { out=$$(cli \"$$@\"); echo \"$$*: $$out\"; [ \"$$out\" = OK ]; }\nok 7000 CLUSTER MEET 127.0.0.1 7001\nok 7000 CLUSTER ADDSLOTSRANGE 0 8191\nok 7001 CLUSTER ADDSLOTSRANGE 8192 16383\n"
 
+  # Idle service whose healthcheck proves the cluster converged: `up --wait cluster-ready`.
+  cluster-ready:
+    image: redis:8.12.2
+    profiles: ["cluster-ready"]
+    network_mode: host
+    depends_on:
+      redis-7000:
+        condition: service_healthy
+      redis-7001:
+        condition: service_healthy
+    command: ["redis-server", "--port", "0", "--unixsocket", "/tmp/idle.sock", "--save", ""]
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          'c() { i=$$(redis-cli -p $$1 --user node_red -a node-red-pass --no-auth-warning cluster info) || return 1; echo "$$i" | grep -q cluster_state:ok && echo "$$i" | grep -q cluster_slots_assigned:16384 && echo "$$i" | grep -q cluster_known_nodes:2; }; c 7000 && c 7001',
+        ]
+      interval: 1s
+      timeout: 3s
+      retries: 60
 volumes:
   redis-7000-data:
   redis-7001-data:

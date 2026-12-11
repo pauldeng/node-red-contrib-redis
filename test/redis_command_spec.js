@@ -1,523 +1,443 @@
-const { describe, it, beforeEach, afterEach } = require("node:test");
-var helper = require("node-red-node-test-helper");
-var redisNode = require("../redis.js");
-var deployment = require("./helpers/deployment");
+"use strict";
 
-helper.init(require.resolve("node-red"));
+// redis-command (and the "routes to its own config's DB" table for redis-command, redis-out and
+// redis-lua-script) on the real Node-RED harness. One deploy holds one chain for each table row:
+// inject -> source Function (builds the row's message) -> node under test -> Debug, with a Catch
+// node on the same Debug. A test then reads Redis one time after the row's Debug record.
+const { describe, it, before, after } = require("node:test");
+const assert = require("node:assert/strict");
+const { directRedis, redisConfigNode, redisOptions } = require("./helpers/deployment");
+const { catchNode, complete, debug, flow, inject } = require("./helpers/flows");
+const { startNodeRed } = require("./helpers/node-red");
 
-describe("redis-command node", () => {
-  const ENV_OPTIONS_NAME = "NODE_RED_REDIS_RUNTIME_OPTIONS";
-  let originalEnvOptions;
+const ENV_NAME = "NODE_RED_REDIS_RUNTIME_OPTIONS";
+const CONFIG = redisConfigNode("config1", "Local");
+const CONFIG_ENV = {
+  id: "config-env",
+  type: "redis-config",
+  name: "EnvConn",
+  options: ENV_NAME,
+  optionsType: "env",
+  cluster: false,
+};
+const P = "test:t4:command:";
+const eq = (actual, expected) => assert.deepEqual(actual, expected);
 
-  beforeEach((t, done) => {
-    originalEnvOptions = process.env[ENV_OPTIONS_NAME];
-    process.env[ENV_OPTIONS_NAME] = JSON.stringify(deployment.redisOptions());
-    helper.startServer(done);
-  });
-  afterEach((t, done) => {
-    helper.unload().then(function () {
-      if (originalEnvOptions === undefined) {
-        delete process.env[ENV_OPTIONS_NAME];
-      } else {
-        process.env[ENV_OPTIONS_NAME] = originalEnvOptions;
-      }
-      helper.stopServer(done);
-    });
-  });
+// A message as JavaScript source: JSON cannot express `payload: undefined`.
+const lit = (o) =>
+  "{" +
+  Object.entries(o)
+    .map(([k, v]) => JSON.stringify(k) + ":" + (v === undefined ? "undefined" : JSON.stringify(v)))
+    .join(",") +
+  "}";
 
-  it("should SET hello=world and GET hello returning world", { timeout: 5000 }, function (t, done) {
-    var flow = [
-      deployment.redisConfigNode("config1", "Local"),
-      {
-        id: "set-node",
+const fn = (id, func, wires) => ({ id, type: "function", outputs: 1, func, wires: [wires] });
+
+// Row: id, command, msg(k) (the message), optional topic, params, block, seed(c, k),
+// then verify(c, k, record) after completion, or error (regex on the Catch message).
+function cmdRow(row) {
+  const k = P + row.id;
+  const id = row.id;
+  return [
+    inject("inj-" + id, undefined, ["src-" + id]),
+    fn("src-" + id, `return ${lit(row.msg(k))};`, ["cmd-" + id]),
+    {
+      id: "cmd-" + id,
+      type: "redis-command",
+      server: "config1",
+      command: row.command,
+      name: row.command,
+      topic: row.topic ?? "",
+      params: row.params ?? "[]",
+      block: Boolean(row.block),
+      wires: [["dbg-" + id]],
+    },
+    catchNode("catch-" + id, ["cmd-" + id], ["dbg-" + id]),
+    debug("dbg-" + id),
+  ];
+}
+
+const SET_VALUE = (c, k, expected) => async () => assert.equal(await c.get(k), expected);
+
+const SCALARS = [
+  ["0", 0, "0"],
+  ["false", false, "false"],
+  ["empty-string", "", ""],
+  ["5", 5, "5"],
+  ["true", true, "true"],
+];
+const FALLBACKS = [
+  ["undefined", { payload: undefined }],
+  ["null", { payload: null }],
+  ["absent", {}],
+];
+const STATIC_PARAMS = [
+  ["array", ["static-value"], "static-value"],
+  ["string", "static-value", "static-value"],
+  ["number", 5, "5"],
+  ["boolean", true, "true"],
+  ["0", 0, "0"],
+  ["false", false, "false"],
+  ["empty-string", "", ""],
+];
+
+// msg.payload is explicit iff it is not undefined/null: falsy scalars are real arguments;
+// undefined/null/absent fall back to the configured static Params.
+const ROWS = [
+  ...SCALARS.map(([label, payload, expected]) => ({
+    id: "set-scalar-" + label,
+    command: "SET",
+    params: JSON.stringify(["should-not-be-used"]),
+    msg: (k) => ({ topic: k, payload }),
+    verify: (c, k) => SET_VALUE(c, k, expected)(),
+  })),
+  ...FALLBACKS.map(([label, extra]) => ({
+    id: "set-fallback-" + label,
+    command: "SET",
+    params: JSON.stringify(["fallback-value"]),
+    msg: (k) => ({ topic: k, ...extra }),
+    verify: (c, k) => SET_VALUE(c, k, "fallback-value")(),
+  })),
+  ...STATIC_PARAMS.map(([label, value, expected]) => ({
+    id: "set-static-" + label,
+    command: "SET",
+    params: JSON.stringify(value),
+    msg: (k) => ({ topic: k }),
+    verify: (c, k) => SET_VALUE(c, k, expected)(),
+  })),
+  // A saved null Params means "no static argument", not an ioredis empty-string argument
+  // (GET would then fail with two arguments).
+  {
+    id: "get-null-params",
+    command: "GET",
+    params: "null",
+    seed: (c, k) => c.set(k, "seeded-value"),
+    msg: (k) => ({ topic: k }),
+    verify: (c, k, rec) => assert.equal(rec.data.msg.payload, "seeded-value"),
+  },
+  // [] and {} are explicit zero-argument payloads that suppress Params.
+  ...[
+    ["empty-array", []],
+    ["empty-object", {}],
+  ].map(([label, payload]) => ({
+    id: "get-zero-arg-" + label,
+    command: "GET",
+    params: JSON.stringify(["should-not-be-used"]),
+    seed: (c, k) => c.set(k, "seeded-value"),
+    msg: (k) => ({ topic: k, payload }),
+    verify: (c, k, rec) => assert.equal(rec.data.msg.payload, "seeded-value"),
+  })),
+  {
+    id: "malformed-params",
+    command: "SET",
+    params: "{not valid json",
+    msg: (k) => ({ topic: k }),
+    error: /Params.*JSON/i,
+  },
+  {
+    id: "malformed-params-payload",
+    command: "SET",
+    params: "{not valid json",
+    msg: (k) => ({ topic: k, payload: "from-payload" }),
+    verify: (c, k) => SET_VALUE(c, k, "from-payload")(),
+  },
+  {
+    id: "err-wrong-args",
+    command: "GET",
+    msg: () => ({ payload: ["a", "b"] }),
+    error: /wrong number of arguments/i,
+  },
+  // ioredis registers the HSET/MSET object transform under the lowercase name only; the node
+  // must apply it for the uppercase name the editor saves as well.
+  ...["HSET", "hset"].map((command) => ({
+    id: "hset-" + command,
+    command,
+    msg: (k) => ({ topic: k, payload: { field1: "val1", field2: "val2" } }),
+    verify: async (c, k) => eq({ ...(await c.hgetall(k)) }, { field1: "val1", field2: "val2" }),
+  })),
+  ...["MSET", "mset"].map((command) => ({
+    id: "mset-" + command,
+    command,
+    msg: (k) => ({ payload: { [k + ":a"]: "1", [k + ":b"]: "2" } }),
+    verify: async (c, k) => eq(await c.mget(k + ":a", k + ":b"), ["1", "2"]),
+  })),
+  // Block mode uses a dedicated connection: CLIENT ID differs from the shared one.
+  ...[
+    ["cid-shared-a", false],
+    ["cid-shared-b", false],
+    ["cid-block-a", true],
+    ["cid-block-b", true],
+  ].map(([id, block]) => ({
+    id,
+    command: "CLIENT",
+    block,
+    msg: () => ({ payload: ["ID"] }),
+    verify: (c, k, rec) => assert.equal(typeof rec.data.msg.payload, "number"),
+  })),
+];
+
+// SELECT warning (R13): one warning for each node and deploy on a shared connection, none in
+// Block mode. A Function node logs a sentinel warning after each reply, so the order of log
+// lines (warning, sentinel, sentinel) proves "exactly one" without a negative wait.
+const SELECT_ROWS = [
+  { id: "select-upper", command: "SELECT", block: false },
+  { id: "select-lower", command: "select", block: false },
+  { id: "select-block", command: "SELECT", block: true },
+];
+const SELECT_WARNING = /SELECT changes the database for every node that uses this Redis config/;
+
+function selectRow(row) {
+  const id = row.id;
+  return [
+    inject("inj-" + id, undefined, ["cmd-" + id]),
+    {
+      id: "cmd-" + id,
+      type: "redis-command",
+      server: "config1",
+      command: row.command,
+      name: row.command,
+      topic: "",
+      params: "[0]",
+      block: row.block,
+      wires: [["sentinel-" + id]],
+    },
+    fn("sentinel-" + id, `node.warn("T4-SENTINEL:${id}");\nreturn msg;`, ["dbg-" + id]),
+    debug("dbg-" + id),
+  ];
+}
+
+// "routes to its own config's DB" (S4): two configs with the same display name (the editor
+// default is "Local") but different ids and DBs. The pool key is the config id, so a write
+// through the node on db 1 must land in db 1.
+const ROUTE_ROWS = [
+  { id: "command", names: ["Local", "Local"] },
+  { id: "out", names: ["Local", "Local"] },
+  { id: "lua", names: ["Local", "Local"] },
+  { id: "lua-distinct-names", names: ["ConfigDb0", "ConfigDb1"], type: "lua" },
+].map((r) => ({ ...r, type: r.type ?? r.id }));
+
+function routeRow(row) {
+  const id = row.id;
+  const key = P + "route:" + id;
+  const node = (db) => {
+    const base = { id: `n${db}-${id}`, server: `cfg${db}-${id}`, wires: [["dbg-route-" + id]] };
+    if (row.type === "command") {
+      return {
+        ...base,
         type: "redis-command",
-        server: "config1",
         command: "SET",
         name: "SET",
         topic: "",
         params: "[]",
-        wires: [["set-helper"]],
-      },
-      { id: "set-helper", type: "helper" },
-      {
-        id: "get-node",
-        type: "redis-command",
-        server: "config1",
-        command: "GET",
-        name: "GET",
-        topic: "",
-        params: "[]",
-        wires: [["get-helper"]],
-      },
-      { id: "get-helper", type: "helper" },
-      {
-        id: "del-node",
-        type: "redis-command",
-        server: "config1",
-        command: "DEL",
-        name: "DEL",
-        topic: "",
-        params: "[]",
-        wires: [["del-helper"]],
-      },
-      { id: "del-helper", type: "helper" },
-    ];
-
-    helper.load(redisNode, flow, function () {
-      var setNode = helper.getNode("set-node");
-      var setHelper = helper.getNode("set-helper");
-      var getNode = helper.getNode("get-node");
-      var getHelper = helper.getNode("get-helper");
-      var delNode = helper.getNode("del-node");
-      var delHelper = helper.getNode("del-helper");
-
-      delHelper.on("input", function () {
-        done();
-      });
-
-      getHelper.on("input", function (msg) {
-        try {
-          msg.payload.should.equal("world");
-          delNode.receive({ topic: "hello" });
-        } catch (err) {
-          done(err);
-        }
-      });
-
-      // After SET completes (payload = "OK"), trigger the GET flow
-      setHelper.on("input", function () {
-        getNode.receive({ topic: "hello" });
-      });
-
-      // Flow 1: inject { topic: "hello", payload: "world" } → SET
-      setNode.receive({ topic: "hello", payload: "world" });
-    });
-  });
-
-  it(
-    "should read redis-config options from an environment variable",
-    { timeout: 5000 },
-    function (t, done) {
-      var flow = [
-        {
-          id: "config-env",
-          type: "redis-config",
-          name: "EnvConn",
-          options: ENV_OPTIONS_NAME,
-          optionsType: "env",
-          cluster: false,
-        },
-        {
-          id: "set-node",
-          type: "redis-command",
-          server: "config-env",
-          command: "SET",
-          name: "SET",
-          topic: "",
-          params: "[]",
-          wires: [["set-helper"]],
-        },
-        { id: "set-helper", type: "helper" },
-        {
-          id: "get-node",
-          type: "redis-command",
-          server: "config-env",
-          command: "GET",
-          name: "GET",
-          topic: "",
-          params: "[]",
-          wires: [["get-helper"]],
-        },
-        { id: "get-helper", type: "helper" },
-        {
-          id: "del-node",
-          type: "redis-command",
-          server: "config-env",
-          command: "DEL",
-          name: "DEL",
-          topic: "",
-          params: "[]",
-          wires: [["del-helper"]],
-        },
-        { id: "del-helper", type: "helper" },
-      ];
-
-      helper.load(redisNode, flow, function () {
-        var setNode = helper.getNode("set-node");
-        var setHelper = helper.getNode("set-helper");
-        var getNode = helper.getNode("get-node");
-        var getHelper = helper.getNode("get-helper");
-        var delNode = helper.getNode("del-node");
-        var delHelper = helper.getNode("del-helper");
-        var key = "test:env-options:hello";
-
-        delHelper.on("input", function () {
-          done();
-        });
-
-        getHelper.on("input", function (msg) {
-          try {
-            msg.payload.should.equal("env-world");
-            delNode.receive({ topic: key });
-          } catch (err) {
-            done(err);
-          }
-        });
-
-        setHelper.on("input", function () {
-          getNode.receive({ topic: key });
-        });
-
-        setNode.receive({ topic: key, payload: "env-world" });
-      });
+      };
     }
-  );
+    if (row.type === "out") {
+      return { ...base, type: "redis-out", command: "rpush", topic: key, obj: false, wires: [] };
+    }
+    return {
+      ...base,
+      type: "redis-lua-script",
+      name: "lua" + db,
+      keyval: 1,
+      func: "redis.call('SET', KEYS[1], ARGV[1])\nreturn 'OK'",
+      stored: false,
+      block: false,
+    };
+  };
+  const msg = row.type === "lua" ? { payload: [key, "valueB"] } : { topic: key, payload: "valueB" };
+  return [
+    redisConfigNode(`cfg0-${id}`, row.names[0], { db: 0 }),
+    redisConfigNode(`cfg1-${id}`, row.names[1], { db: 1 }),
+    node(0), // constructed first: seeds the pool with a db 0 client under its own config id
+    node(1),
+    inject("inj-route-" + id, undefined, ["src-route-" + id]),
+    fn("src-route-" + id, `return ${lit(msg)};`, [`n1-${id}`]),
+    complete("cmp-route-" + id, [`n1-${id}`], ["dbg-route-" + id]),
+    catchNode("catch-route-" + id, [`n1-${id}`], ["dbg-route-" + id]),
+    debug("dbg-route-" + id),
+  ];
+}
 
-  // ── connection isolation ─────────────────────────────────────────────────
-  // Historical bug (fixed): redis-command pooled its non-blocking client keyed by the
-  // config node's *display name* (`this.server.name`), which defaults to "Local" and is
-  // user-editable. Two configs with different ids but the same name silently shared one
-  // client, so a redis-command node pointed at one DB could end up reading/writing another.
-  // The invariant this test protects: the pool is keyed by the config-node id (`n.server`),
-  // which is unique and immutable regardless of display name.
-  it(
-    "routes a redis-command SET to its own config's DB even when both configs share the default name 'Local'",
-    { timeout: 5000 },
-    async function () {
-      var key = "test:command:conntest:samename";
-      var flow = [
-        deployment.redisConfigNode("cfg-cmd-samename-db0", "Local", { db: 0 }),
-        deployment.redisConfigNode("cfg-cmd-samename-db1", "Local", { db: 1 }),
-        // Constructed first: seeds the pool with a db-0 client under its own config id.
-        {
-          id: "set-db0",
-          type: "redis-command",
-          server: "cfg-cmd-samename-db0",
-          command: "SET",
-          name: "SET",
-          topic: "",
-          params: "[]",
-          wires: [],
-        },
-        // Points at db 1 — must not reuse the db-0 client above.
-        {
-          id: "set-db1",
-          type: "redis-command",
-          server: "cfg-cmd-samename-db1",
-          command: "SET",
-          name: "SET",
-          topic: "",
-          params: "[]",
-          wires: [["set-db1-helper"]],
-        },
-        { id: "set-db1-helper", type: "helper" },
-      ];
+// The default config and the env-var config both round-trip SET, GET and DEL.
+function roundTrip(id, server, value) {
+  const key = P + id;
+  const call = (name, command, wires) => ({
+    id: `${name}-${id}`,
+    type: "redis-command",
+    server,
+    command,
+    name: command,
+    topic: "",
+    params: "[]",
+    wires: [wires],
+  });
+  return [
+    inject("inj-" + id, undefined, ["src-" + id]),
+    fn("src-" + id, `return ${lit({ topic: key, payload: value })};`, ["set-" + id]),
+    call("set", "SET", ["f1-" + id]),
+    fn("f1-" + id, `return { topic: ${JSON.stringify(key)} };`, ["get-" + id]),
+    call("get", "GET", ["f2-" + id]),
+    fn("f2-" + id, `return { topic: ${JSON.stringify(key)}, got: msg.payload };`, ["del-" + id]),
+    call("del", "DEL", ["dbg-" + id]),
+    catchNode("catch-" + id, ["set-" + id, "get-" + id, "del-" + id], ["dbg-" + id]),
+    debug("dbg-" + id),
+  ];
+}
 
-      await helper.load(redisNode, flow);
-      var setDb1 = helper.getNode("set-db1");
-      var setDb1Helper = helper.getNode("set-db1-helper");
-      var written = new Promise((resolve) => setDb1Helper.once("input", resolve));
+describe("redis-command node", () => {
+  let nr;
+  let client;
+  let client1;
+  let originalEnv;
+  const results = new Map();
+  const dbg = (id, after) => nr.waitFor("debug", (d) => d.id === id, after && { after });
 
-      setDb1.receive({ topic: key, payload: "valueB" });
-      await written;
+  const wipe = async () => {
+    for (const c of [client, client1]) {
+      const keys = await c.keys(P + "*");
+      if (keys.length > 0) {
+        await c.del(keys);
+      }
+    }
+  };
 
-      var probe0 = deployment.directRedis({ db: 0 });
-      var probe1 = deployment.directRedis({ db: 1 });
-      var inDb0, inDb1;
+  before(
+    async () => {
+      originalEnv = process.env[ENV_NAME];
+      process.env[ENV_NAME] = JSON.stringify(redisOptions()); // the child inherits it
+      nr = await startNodeRed();
       try {
-        [inDb0, inDb1] = await Promise.all([probe0.get(key), probe1.get(key)]);
-        await Promise.all([probe0.del(key), probe1.del(key)]);
-      } finally {
-        probe0.disconnect();
-        probe1.disconnect();
+        client = directRedis({ commandTimeout: 10_000 });
+        client1 = directRedis({ db: 1, commandTimeout: 10_000 });
+        await wipe();
+        for (const row of ROWS) {
+          await row.seed?.(client, P + row.id);
+        }
+        await nr.deploy([
+          CONFIG,
+          CONFIG_ENV,
+          ...flow(
+            ...ROWS.map(cmdRow),
+            ...SELECT_ROWS.map(selectRow),
+            ...ROUTE_ROWS.map(routeRow),
+            roundTrip("roundtrip-default", "config1", "world"),
+            roundTrip("roundtrip-env", "config-env", "env-world")
+          ),
+        ]);
+        const ids = [
+          ...ROWS.map((r) => r.id),
+          ...ROUTE_ROWS.map((r) => "route-" + r.id),
+          "roundtrip-default",
+          "roundtrip-env",
+        ];
+        for (const id of ids) {
+          await nr.inject("inj-" + id);
+        }
+        for (const id of ids) {
+          results.set(id, await dbg("dbg-" + id));
+        }
+      } catch (err) {
+        client?.disconnect();
+        client1?.disconnect();
+        await nr.stop();
+        throw err;
       }
-
-      if (inDb1 !== "valueB") {
-        throw new Error(
-          "redis-command node pointed at db 1 should write to db 1 (got db1=" +
-            JSON.stringify(inDb1) +
-            ", db0=" +
-            JSON.stringify(inDb0) +
-            "). If the value landed in db 0, the two default-named 'Local' " +
-            "configs are sharing one pooled connection."
-        );
-      }
-    }
+    },
+    { timeout: 60_000 }
   );
 
-  // ── payload/argument handling ────────────────────────────────────────────
-  // `msg.payload` is explicit iff `!== undefined && !== null`. Explicit scalars
-  // (including falsy ones: 0, false, "") and explicit non-empty arrays/objects
-  // become the command's arguments; undefined/null/absent fall back to the
-  // node's configured static Params. Historically `if (msg.payload)` dropped
-  // 0/false/"" entirely, and a `typeof`-only switch silently ignored numbers
-  // and booleans altogether (ignored even when truthy, e.g. 5 or true).
-  describe("payload/argument handling", function () {
-    function makeCmdFlow(command, topic, params) {
-      return [
-        deployment.redisConfigNode("cfg-argh", "Local"),
-        {
-          id: "cmd",
-          type: "redis-command",
-          server: "cfg-argh",
-          command: command,
-          name: command,
-          topic: topic,
-          params: params !== undefined ? params : "[]",
-          wires: [["cmd-helper"]],
-        },
-        { id: "cmd-helper", type: "helper" },
-      ];
+  after(async () => {
+    try {
+      await wipe();
+    } finally {
+      try {
+        client.disconnect();
+        client1.disconnect();
+      } finally {
+        try {
+          await nr.stop();
+        } finally {
+          if (originalEnv === undefined) {
+            delete process.env[ENV_NAME];
+          } else {
+            process.env[ENV_NAME] = originalEnv;
+          }
+        }
+      }
     }
-
-    const scalarCases = [
-      { label: "0 (falsy number)", payload: 0, expected: "0" },
-      { label: "false (falsy boolean)", payload: false, expected: "false" },
-      { label: '"" (empty string)', payload: "", expected: "" },
-      { label: "5 (truthy number)", payload: 5, expected: "5" },
-      { label: "true (truthy boolean)", payload: true, expected: "true" },
-    ];
-
-    scalarCases.forEach(function (c) {
-      it(
-        "SET treats explicit payload " +
-          c.label +
-          " as the value (not dropped, not Params fallback)",
-        { timeout: 5000 },
-        async function () {
-          const key = "test:command:argh:scalar:" + encodeURIComponent(JSON.stringify(c.payload));
-          await helper.load(
-            redisNode,
-            makeCmdFlow("SET", key, JSON.stringify(["should-not-be-used"]))
-          );
-          const cmd = helper.getNode("cmd");
-          const cmdHelper = helper.getNode("cmd-helper");
-          const received = new Promise((resolve) => cmdHelper.once("input", resolve));
-
-          cmd.receive({ topic: key, payload: c.payload });
-          await received;
-
-          const probe = deployment.directRedis();
-          try {
-            (await probe.get(key)).should.equal(c.expected);
-          } finally {
-            await probe.del(key);
-            probe.disconnect();
-          }
-        }
-      );
-    });
-
-    [
-      { label: "undefined", send: { includePayload: true, payload: undefined } },
-      { label: "null", send: { includePayload: true, payload: null } },
-      { label: "absent", send: { includePayload: false } },
-    ].forEach(function (c) {
-      it(
-        "SET falls back to configured Params when payload is " + c.label,
-        { timeout: 5000 },
-        async function () {
-          const key = "test:command:argh:fallback:" + c.label;
-          await helper.load(redisNode, makeCmdFlow("SET", key, JSON.stringify(["fallback-value"])));
-          const cmd = helper.getNode("cmd");
-          const cmdHelper = helper.getNode("cmd-helper");
-          const received = new Promise((resolve) => cmdHelper.once("input", resolve));
-          const msg = { topic: key };
-          if (c.send.includePayload) {
-            msg.payload = c.send.payload;
-          }
-
-          cmd.receive(msg);
-          await received;
-
-          const probe = deployment.directRedis();
-          try {
-            (await probe.get(key)).should.equal("fallback-value");
-          } finally {
-            await probe.del(key);
-            probe.disconnect();
-          }
-        }
-      );
-    });
-
-    // Static Params contract (msg.payload absent, so Params is the sole argument source):
-    // an array expands to multiple arguments; a string/number/boolean Params value is one
-    // argument (including falsy 0/false/""); null retains its historical meaning of "no
-    // static argument" rather than becoming an ioredis-stringified empty-string argument.
-    const scalarParamsCases = [
-      { label: "array Params", paramsValue: ["static-value"], expectStored: "static-value" },
-      { label: "string Params", paramsValue: "static-value", expectStored: "static-value" },
-      { label: "number Params", paramsValue: 5, expectStored: "5" },
-      { label: "boolean Params", paramsValue: true, expectStored: "true" },
-      { label: "0 Params", paramsValue: 0, expectStored: "0" },
-      { label: "false Params", paramsValue: false, expectStored: "false" },
-      { label: 'empty-string Params (JSON "")', paramsValue: "", expectStored: "" },
-    ];
-
-    scalarParamsCases.forEach(function (c) {
-      it("SET applies static " + c.label + " as the value", { timeout: 5000 }, async function () {
-        const key = "test:command:argh:staticparams:" + c.label.replace(/[^a-z0-9]/gi, "");
-        await helper.load(redisNode, makeCmdFlow("SET", key, JSON.stringify(c.paramsValue)));
-        const cmd = helper.getNode("cmd");
-        const cmdHelper = helper.getNode("cmd-helper");
-        const received = new Promise((resolve) => cmdHelper.once("input", resolve));
-
-        cmd.receive({ topic: key });
-        await received;
-
-        const probe = deployment.directRedis();
-        try {
-          (await probe.get(key)).should.equal(c.expectStored);
-        } finally {
-          await probe.del(key);
-          probe.disconnect();
-        }
-      });
-    });
-
-    it(
-      "null Params contributes no static argument (not an ioredis-stringified empty string)",
-      { timeout: 5000 },
-      async function () {
-        const key = "test:command:argh:staticparams:null";
-        const probe = deployment.directRedis();
-        await probe.set(key, "seeded-value");
-        try {
-          await helper.load(redisNode, makeCmdFlow("GET", key, JSON.stringify(null)));
-          const cmd = helper.getNode("cmd");
-          const cmdHelper = helper.getNode("cmd-helper");
-          const received = new Promise((resolve) => cmdHelper.once("input", resolve));
-
-          cmd.receive({ topic: key });
-          const msg = await received;
-
-          // If null had leaked in as an extra empty-string argument, GET would receive two
-          // arguments and error instead of returning the seeded value.
-          msg.payload.should.equal("seeded-value");
-        } finally {
-          await probe.del(key);
-          probe.disconnect();
-        }
-      }
-    );
-
-    // Characterization: [] and {} are ALREADY (before this task) explicit
-    // zero-argument payloads that suppress Params — GET only accepts one
-    // argument, so if either leaked an extra Params-derived argument or a
-    // stringified "[object Object]", the command would error.
-    [
-      { label: "[] (empty array)", payload: [] },
-      { label: "{} (empty object)", payload: {} },
-    ].forEach(function (c) {
-      it(
-        "GET treats explicit payload " +
-          c.label +
-          " as a zero-argument payload (suppresses Params)",
-        { timeout: 5000 },
-        async function () {
-          const key = "test:command:argh:zeroarg:" + c.label.replace(/[^a-z]/gi, "");
-          const probe = deployment.directRedis();
-          await probe.set(key, "seeded-value");
-          try {
-            await helper.load(
-              redisNode,
-              makeCmdFlow("GET", key, JSON.stringify(["should-not-be-used"]))
-            );
-            const cmd = helper.getNode("cmd");
-            const cmdHelper = helper.getNode("cmd-helper");
-            const received = new Promise((resolve) => cmdHelper.once("input", resolve));
-
-            cmd.receive({ topic: key, payload: c.payload });
-            const msg = await received;
-
-            cmd.error.callCount.should.equal(0);
-            msg.payload.should.equal("seeded-value");
-          } finally {
-            await probe.del(key);
-            probe.disconnect();
-          }
-        }
-      );
-    });
-
-    it(
-      "calls node.error (not a silent bare command) when configured Params is malformed JSON",
-      { timeout: 5000 },
-      async function () {
-        const key = "test:command:argh:malformed-params";
-        await helper.load(redisNode, makeCmdFlow("SET", key, "{not valid json"));
-        const cmd = helper.getNode("cmd");
-        const errored = new Promise((resolve) => cmd.once("call:error", resolve));
-
-        cmd.receive({ topic: key });
-        await errored;
-
-        cmd.error.callCount.should.be.above(0);
-        String(cmd.error.firstCall.args[0]).should.match(/Params.*JSON/i);
-      }
-    );
-
-    // ioredis registers the HSET/MSET field-value argument transform under the exact
-    // lowercase command name (ioredis Command.js). The editor now saves/suggests uppercase
-    // command names, so both cases must apply the transform for a non-empty object payload.
-    [
-      { label: "uppercase", command: "HSET" },
-      { label: "lowercase", command: "hset" },
-    ].forEach(function (c) {
-      it(
-        "HSET (" + c.label + ") applies the field/value object transform",
-        { timeout: 5000 },
-        async function () {
-          const key = "test:command:argh:hset:" + c.label;
-          await helper.load(redisNode, makeCmdFlow(c.command, key, "[]"));
-          const cmd = helper.getNode("cmd");
-          const cmdHelper = helper.getNode("cmd-helper");
-          const received = new Promise((resolve) => cmdHelper.once("input", resolve));
-
-          cmd.receive({ topic: key, payload: { field1: "val1", field2: "val2" } });
-          await received;
-
-          const probe = deployment.directRedis();
-          try {
-            const stored = await probe.hgetall(key);
-            stored.should.deepEqual({ field1: "val1", field2: "val2" });
-          } finally {
-            await probe.del(key);
-            probe.disconnect();
-          }
-        }
-      );
-    });
-
-    [
-      { label: "uppercase", command: "MSET" },
-      { label: "lowercase", command: "mset" },
-    ].forEach(function (c) {
-      it(
-        "MSET (" + c.label + ") applies the field/value object transform",
-        { timeout: 5000 },
-        async function () {
-          await helper.load(redisNode, makeCmdFlow(c.command, "", "[]"));
-          const cmd = helper.getNode("cmd");
-          const cmdHelper = helper.getNode("cmd-helper");
-          const received = new Promise((resolve) => cmdHelper.once("input", resolve));
-          const keyA = "test:command:argh:mset:" + c.label + ":a";
-          const keyB = "test:command:argh:mset:" + c.label + ":b";
-
-          cmd.receive({ payload: { [keyA]: "1", [keyB]: "2" } });
-          await received;
-
-          const probe = deployment.directRedis();
-          try {
-            const stored = await probe.mget(keyA, keyB);
-            stored.should.eql(["1", "2"]);
-          } finally {
-            await probe.del(keyA, keyB);
-            probe.disconnect();
-          }
-        }
-      );
-    });
   });
+
+  for (const row of ROWS) {
+    it(row.id, async () => {
+      const rec = results.get(row.id);
+      if (row.error) {
+        assert.match(rec.data.msg.error.message, row.error);
+      } else {
+        assert.equal(rec.data.msg.error, undefined);
+        await row.verify(client, P + row.id, rec);
+      }
+    });
+  }
+
+  it("block mode uses a dedicated connection; shared nodes use one connection", () => {
+    const id = (name) => results.get(name).data.msg.payload;
+    assert.equal(id("cid-shared-a"), id("cid-shared-b"));
+    assert.notEqual(id("cid-block-a"), id("cid-shared-a"));
+    assert.notEqual(id("cid-block-a"), id("cid-block-b"));
+  });
+
+  it("round trips SET, GET and DEL with options from the config and from an env variable", async () => {
+    for (const [id, value] of [
+      ["roundtrip-default", "world"],
+      ["roundtrip-env", "env-world"],
+    ]) {
+      const msg = results.get(id).data.msg;
+      assert.equal(msg.error, undefined);
+      assert.equal(msg.got, value);
+      assert.equal(msg.payload, 1);
+      assert.equal(await client.get(P + id), null);
+    }
+  });
+
+  // S4: one table for the connection-pool identity of every node type.
+  for (const row of ROUTE_ROWS) {
+    it(`routes ${row.type} to its own config's DB (names ${row.names.join("/")})`, async () => {
+      const key = P + "route:" + row.id;
+      assert.equal(results.get("route-" + row.id).data.msg.error, undefined);
+      const read = (c) => (row.type === "out" ? c.lrange(key, 0, -1) : c.get(key));
+      const want = row.type === "out" ? ["valueB"] : "valueB";
+      const none = row.type === "out" ? [] : null;
+      eq(await read(client1), want);
+      eq(await read(client), none);
+    });
+  }
+
+  for (const row of SELECT_ROWS) {
+    it(
+      row.block
+        ? "does not warn about SELECT in Block mode"
+        : `warns one time per node when a shared-connection redis-command sends ${row.command}`,
+      async () => {
+        const cursor = nr.mark();
+        const seen = [];
+        for (let i = 0; i < 2; i++) {
+          await nr.inject("inj-" + row.id);
+          const rec = await dbg("dbg-" + row.id, cursor);
+          assert.equal(rec.data.msg.payload, "OK");
+        }
+        // Log lines are one ordered stream: [warning,] sentinel 1, sentinel 2.
+        let after = cursor;
+        while (seen.filter((s) => s === "sentinel").length < 2) {
+          const hit = await nr.waitFor(
+            "log",
+            (l) => SELECT_WARNING.test(l) || l.includes("T4-SENTINEL:" + row.id),
+            { after }
+          );
+          after = hit.seq;
+          seen.push(SELECT_WARNING.test(hit.data) ? "warning" : "sentinel");
+        }
+        eq(seen, row.block ? ["sentinel", "sentinel"] : ["warning", "sentinel", "sentinel"]);
+      }
+    );
+  }
 });

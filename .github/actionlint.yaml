@@ -1,0 +1,7 @@
+# actionlint 1.7.12 does not know `concurrency.queue` yet. GitHub added it on 2026-05-07:
+# https://github.blog/changelog/2026-05-07-github-actions-concurrency-groups-now-allow-larger-queues
+# Remove this ignore when actionlint supports the key.
+paths:
+  .github/workflows/release.yml:
+    ignore:
+      - 'unexpected key "queue" for "concurrency" section'

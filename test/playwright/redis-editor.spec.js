@@ -2,6 +2,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const { on, once } = require("node:events");
 const { test, expect } = require("playwright/test");
 const {
   deploy,
@@ -14,6 +15,10 @@ const {
   setSelectValue,
   startNodeRed,
 } = require("./helpers/node-red-editor");
+const { COMMANDS } = require("../../resources/redis-editor.js");
+
+// Raw V8 coverage of resources/redis-editor.js. check-editor-coverage.js reads these files.
+const COVERAGE_DIR = path.join(__dirname, "../../test-results/editor-coverage");
 
 function noauthOptions() {
   return JSON.parse(process.env.REDIS_PLAYWRIGHT_NOAUTH_OPTIONS || "{}");
@@ -70,24 +75,34 @@ async function useEnvConnection(page, envName) {
   await clickConnectionTest(page, "#redis-config-tab-options");
 }
 
+// The save browser selects its folder after the library list loads: wait for the selected row.
 async function waitForLibrarySaveFolder(page) {
-  await page.waitForFunction(() => {
-    const browser = $("#red-ui-library-dialog-save-browser .red-ui-treeList");
-    if (browser.length === 0 || typeof browser.treeList !== "function") {
-      return false;
-    }
-    const selected = browser.treeList("selected");
-    return selected && Array.isArray(selected.children);
-  });
+  await page
+    .locator("#red-ui-library-dialog-save-browser .red-ui-treeList-label.selected")
+    .waitFor({ state: "visible", timeout: 10_000 });
 }
 
 test.describe("Node-RED Redis editor", () => {
   let nodeRed;
 
-  test.afterEach(async () => {
-    if (nodeRed) {
-      await nodeRed.stop();
-      nodeRed = null;
+  test.beforeEach(async ({ page }) => {
+    await page.coverage.startJSCoverage({ resetOnNavigation: false });
+  });
+
+  test.afterEach(async ({ page }, testInfo) => {
+    try {
+      const entries = await page.coverage.stopJSCoverage();
+      const editorEntries = entries.filter((entry) => entry.url.endsWith("/redis-editor.js"));
+      fs.mkdirSync(COVERAGE_DIR, { recursive: true });
+      fs.writeFileSync(
+        path.join(COVERAGE_DIR, `${testInfo.testId}.json`),
+        JSON.stringify(editorEntries)
+      );
+    } finally {
+      if (nodeRed) {
+        await nodeRed.stop();
+        nodeRed = null;
+      }
     }
   });
 
@@ -127,6 +142,34 @@ test.describe("Node-RED Redis editor", () => {
       await saveConfigDialog(page);
       await deploy(page);
       await runPingCheck(page);
+    });
+  });
+
+  test("redis-config Test connection shows a fixed diagnostic and never a password", async ({
+    page,
+  }) => {
+    const secret = "pw-secret-playwright-91c";
+    nodeRed = await startNodeRed(noauthOptions());
+    await openEditor(page, nodeRed.url);
+    await openRedisConfig(page);
+
+    const row = page.locator("#redis-config-tab-connection .redis-config-test-row");
+    const message = row.locator(".redis-config-test-message");
+
+    await test.step("success shows PONG and the event names", async () => {
+      await useJsonSingleConnection(page);
+      await expect(message).toHaveClass(/redis-config-success/);
+      await expect(message).toHaveAttribute("title", /ready @\d+ms/);
+    });
+
+    await test.step("failure shows a fixed message without the password", async () => {
+      await setInputValue(page, "#redis-config-single-port", "1");
+      await setInputValue(page, "#redis-config-single-password", secret);
+      await row.locator(".redis-config-test-button").click();
+      await expect(message).toContainText("Connection refused", { timeout: 15000 });
+      await expect(message).toHaveClass(/redis-config-error/);
+      expect(await message.textContent()).not.toContain(secret);
+      expect((await message.getAttribute("title")) || "").not.toContain(secret);
     });
   });
 
@@ -192,6 +235,13 @@ test.describe("Node-RED Redis editor", () => {
     await expect(testRow.locator(".redis-config-test-message")).toHaveText(
       "A socket path is required"
     );
+
+    // A relative path gets a recommendation, not an error. Done stays enabled.
+    await setInputValue(page, "#redis-config-single-path", "redis.sock");
+    await expect(page.locator("#redis-config-single-path-message")).toContainText(
+      "An absolute path is recommended"
+    );
+    await expect(page.locator("#node-config-dialog-ok")).toBeEnabled();
 
     await setInputValue(page, "#redis-config-single-path", "/tmp/redis.sock");
     await expect(page.locator("#node-config-dialog-ok")).toBeEnabled();
@@ -300,18 +350,23 @@ test.describe("Node-RED Redis editor", () => {
     );
     await expect(page.locator("#red-ui-library-dialog-save-button")).toBeEnabled();
     await waitForLibrarySaveFolder(page);
-    const saveResponsePromise = page.waitForResponse((response) => {
-      return (
+    // The iterator exists before the click, so the save response cannot be missed (A1).
+    const responses = on(page, "response", { signal: AbortSignal.timeout(10_000) });
+    await page.locator("#red-ui-library-dialog-save-button").click();
+    let saveResponse;
+    for await (const [response] of responses) {
+      if (
         response.request().method() === "POST" &&
         response.url().includes("/library/local/functions/")
-      );
-    });
-    await page.locator("#red-ui-library-dialog-save-button").click();
-    const saveResponse = await saveResponsePromise;
+      ) {
+        saveResponse = response;
+        break;
+      }
+    }
     expect(saveResponse.ok()).toBeTruthy();
 
     const savedFile = path.join(nodeRed.userDir, "lib", "functions", "stored-block-test.lua");
-    await expect.poll(() => fs.existsSync(savedFile), { timeout: 5000 }).toBe(true);
+    expect(fs.existsSync(savedFile)).toBe(true);
     const saved = fs.readFileSync(savedFile, "utf8");
     expect(saved).toContain("// name: stored block test");
     expect(saved).toContain("// keyval: 2");
@@ -321,6 +376,58 @@ test.describe("Node-RED Redis editor", () => {
     expect(saved).toContain("// readonly: true");
     expect(saved).toContain("// fname: demofn");
     expect(saved).toContain("return redis.call('PING')");
+
+    // Library open: change every field, then load the saved entry back.
+    await setInputValue(page, "#node-input-fname", "");
+    await page.selectOption("#node-input-mode", "script");
+    await setInputValue(page, "#node-input-name", "other");
+    await setInputValue(page, "#node-input-keyval", "0");
+    await page.locator("#node-input-stored").setChecked(false);
+    await page.locator("#node-input-readonly").setChecked(false);
+    await page.locator("#node-input-block").setChecked(false);
+    await setCodeEditorValue(page, "node-input-func-editor", "return 1");
+
+    await page.locator("#node-input-lua-lookup").click();
+    await page.locator("#node-input-lua-menu-open-library").click();
+    const browser = page.locator("#red-ui-library-dialog-load-browser");
+    await expect(browser).toBeVisible();
+    // The "lua" folder starts collapsed. Click it, then pick the saved file.
+    await browser.getByText("lua", { exact: true }).click();
+    const entry = browser.getByText("stored-block-test.lua");
+    await entry.waitFor({ state: "visible" });
+    await entry.click();
+    await expect(page.locator("#red-ui-library-dialog-load-preview-text")).toContainText(
+      "return redis.call('PING')"
+    );
+    await page.getByRole("button", { name: "Load", exact: true }).click();
+
+    await expect(page.locator("#node-input-name")).toHaveValue("stored block test");
+    await expect(page.locator("#node-input-keyval")).toHaveValue("2");
+    await expect(page.locator("#node-input-mode")).toHaveValue("function");
+    await expect(page.locator("#redis-lua-fname-row")).toBeVisible();
+    await expect(page.locator("#node-input-fname")).toHaveValue("demofn");
+    await expect(page.locator("#node-input-stored")).toBeChecked();
+    await expect(page.locator("#node-input-readonly")).toBeChecked();
+    await expect(page.locator("#node-input-block")).toBeChecked();
+    const loaded = await page.evaluate(() => RED.editor.getEditStack().at(-1).editor.getValue());
+    expect(loaded).toContain("return redis.call('PING')");
+
+    // Done stores the loaded values on the node.
+    await page.getByRole("button", { name: "Done", exact: true }).click();
+    const node = await page.evaluate(() => {
+      const { name, keyval, mode, fname, stored, readonly, block, func } = RED.nodes.node("lua1");
+      return { name, keyval, mode, fname, stored, readonly, block, func };
+    });
+    expect(node).toMatchObject({
+      name: "stored block test",
+      keyval: "2",
+      mode: "function",
+      fname: "demofn",
+      stored: true,
+      readonly: true,
+      block: true,
+    });
+    expect(node.func).toContain("return redis.call('PING')");
   });
 
   test("redis-lua-script fresh node gets a library template when switched to Function mode", async ({
@@ -411,6 +518,12 @@ test.describe("Node-RED Redis editor", () => {
     await expect(page.locator("#redis-lua-stored-row")).toBeHidden();
     await expect(page.locator("#redis-lua-editor-label")).toHaveText("Lua Library");
 
+    // The function name is mandatory in Function mode.
+    await setInputValue(page, "#node-input-fname", "");
+    await expect(page.locator("#node-input-fname")).toHaveClass(/input-error/);
+    await setInputValue(page, "#node-input-fname", "demofn");
+    await expect(page.locator("#node-input-fname")).not.toHaveClass(/input-error/);
+
     // Switching to Script mode flips visibility (Stored shown, Function hidden)...
     await page.selectOption("#node-input-mode", "script");
     await expect(page.locator("#redis-lua-stored-row")).toBeVisible();
@@ -457,13 +570,54 @@ test.describe("Node-RED Redis editor", () => {
     await expect(page.locator("#node-input-groupname-row")).toBeHidden();
     await expect(page.locator("#node-input-consumername-row")).toBeHidden();
 
+    // Timeout: the runtime accepts a finite number of 0 or more, and blank means 0.
+    await setInputValue(page, "#node-input-timeout", "-1");
+    await expect(page.locator("#node-input-timeout")).toHaveClass(/input-error/);
+    await setInputValue(page, "#node-input-timeout", "0");
+    await expect(page.locator("#node-input-timeout")).not.toHaveClass(/input-error/);
+    await setInputValue(page, "#node-input-timeout", "");
+    await expect(page.locator("#node-input-timeout")).not.toHaveClass(/input-error/);
+    await setInputValue(page, "#node-input-timeout", "${T}"); // kept, not cleared
+    await expect(page.locator("#node-input-timeout")).not.toHaveClass(/input-error/);
+
+    // Drain mode is for blocking pops only; the batch size only for the batch mode.
+    await expect(page.locator("#node-input-drain-row")).toBeVisible();
+    await expect(page.locator("#node-input-batchsize-row")).toBeHidden();
+    await setSelectValue(page, "#node-input-drain", "batch");
+    await expect(page.locator("#node-input-batchsize-row")).toBeVisible();
+    await setInputValue(page, "#node-input-batchsize", "1");
+    await expect(page.locator("#node-input-batchsize")).toHaveClass(/input-error/);
+    await setInputValue(page, "#node-input-batchsize", "");
+    await expect(page.locator("#node-input-batchsize")).not.toHaveClass(/input-error/); // 100
+    await setInputValue(page, "#node-input-batchsize", "${BATCH_SIZE}");
+    await expect(page.locator("#node-input-batchsize")).not.toHaveClass(/input-error/);
+    await expect(page.locator("#node-input-batchsize")).toHaveValue("${BATCH_SIZE}");
+    await page.locator("#node-dialog-ok").click();
+    await page.locator("#node-dialog-ok").waitFor({ state: "hidden" });
+    await page.evaluate(() => RED.editor.edit(RED.nodes.node("redis-in-1")));
+    await page.waitForSelector("#node-input-command", { state: "visible" });
+    await expect(page.locator("#node-input-drain")).toHaveValue("batch");
+    await expect(page.locator("#node-input-batchsize")).toHaveValue("${BATCH_SIZE}"); // survives
+    await expect(page.locator("#node-input-batchsize-row")).toBeVisible();
+    await expect(page.locator("#node-input-timeout")).toHaveValue("${T}"); // survives open + OK
+
     await setSelectValue(page, "#node-input-command", "subscribe");
+    // Only blocking pops reject a negative Timeout; the other commands ignore the field.
+    expect(
+      await page.evaluate(() =>
+        RED.nodes.getType("redis-in").defaults.timeout.validate.call({ command: "subscribe" }, "-1")
+      )
+    ).toBe(true);
+    await expect(page.locator("#node-input-drain-row")).toBeHidden();
+    await expect(page.locator("#node-input-batchsize-row")).toBeHidden();
     await expect(page.locator("#node-input-timeout-row")).toBeHidden();
     await expect(page.locator("#node-input-groupname-row")).toBeHidden();
     await expect(page.locator("#node-input-consumername-row")).toBeHidden();
 
     await setSelectValue(page, "#node-input-command", "xreadgroup");
     await expect(page.locator("#node-input-timeout-row")).toBeHidden();
+    await expect(page.locator("#node-input-drain-row")).toBeHidden();
+    await expect(page.locator("#node-input-batchsize-row")).toBeHidden();
     await expect(page.locator("#node-input-groupname-row")).toBeVisible();
     await expect(page.locator("#node-input-consumername-row")).toBeVisible();
   });
@@ -494,6 +648,226 @@ test.describe("Node-RED Redis editor", () => {
       };
     });
     expect(saved).toEqual({ params: '["hello"]', paramsType: "json" });
+  });
+
+  test("redis-command datalist shows exactly the audited command array", async ({ page }) => {
+    nodeRed = await startNodeRed(noauthOptions());
+    await openEditor(page, nodeRed.url);
+    await page.evaluate(() => {
+      RED.editor.edit(RED.nodes.node("redis-ping"));
+    });
+    await page.waitForSelector("#node-input-command", { state: "visible" });
+
+    const input = page.locator("#node-input-command");
+    await expect(input).toHaveAttribute("type", "text");
+    await expect(input).toHaveAttribute("list", "node-input-command-list");
+    const rendered = await page.$$eval("#node-input-command-list option", (options) =>
+      options.map((option) => option.getAttribute("value"))
+    );
+    expect(rendered.length).toBe(COMMANDS.length);
+    expect(new Set(rendered)).toEqual(new Set(COMMANDS));
+    await page.locator("#node-dialog-cancel").click();
+  });
+
+  test("help sidebar renders the Markdown help of each node type", async ({ page }) => {
+    nodeRed = await startNodeRed(noauthOptions());
+    await openEditor(page, nodeRed.url);
+    for (const type of [
+      "redis-config",
+      "redis-in",
+      "redis-out",
+      "redis-command",
+      "redis-lua-script",
+      "redis-instance",
+    ]) {
+      await page.evaluate((nodeType) => RED.sidebar.help.show(nodeType), type);
+      const help = page.locator(".red-ui-help > .red-ui-help");
+      await expect(help.locator("h3", { hasText: "Details" }).first()).toBeVisible();
+      await expect(help.locator("h3", { hasText: "References" }).first()).toBeVisible();
+      const text = await help.innerText();
+      expect(text, type).not.toMatch(/^\s*#{2,}\s/m);
+      expect(text, type).not.toContain("**");
+      expect(text, type).not.toContain("```");
+      // Node-RED turns each ": name (type) : text" line into a dt/dd pair, only if the line
+      // starts in column 0 and its text has no colon. Anything else shows as raw text.
+      const expected = await page.evaluate((nodeType) => {
+        const source = document.querySelector(`script[data-help-name="${nodeType}"]`).innerHTML;
+        return source.split("\n").filter((line) => /^\s*: /.test(line)).length;
+      }, type);
+      expect(expected, type).toBeGreaterThan(0);
+      await expect(help.locator("dl.message-properties dt"), type).toHaveCount(expected);
+      await expect(help.locator("dl.message-properties dd"), type).toHaveCount(expected);
+      const emptyOrRaw = await help.evaluate((root) => ({
+        empty: [...root.querySelectorAll("dl.message-properties dd")].filter(
+          (dd) => !dd.textContent.trim()
+        ).length,
+        raw: [...root.querySelectorAll("p, li, dd")].filter((el) => /^\s*: /.test(el.textContent))
+          .length,
+      }));
+      expect(emptyOrRaw, type).toEqual({ empty: 0, raw: 0 });
+    }
+  });
+
+  test("redis-instance example stores the client in global context", async ({ page }) => {
+    nodeRed = await startNodeRed(noauthOptions());
+    await openEditor(page, nodeRed.url);
+    const example = JSON.parse(
+      fs.readFileSync(path.join(__dirname, "../../examples/redis-instance.json"), "utf8")
+    );
+    for (const node of example) {
+      if (node.type === "redis-config") {
+        node.options = JSON.stringify(noauthOptions());
+      }
+    }
+    await page.evaluate((flow) => {
+      RED.nodes.import(flow, { markChanged: true });
+      RED.view.redraw(true);
+    }, example);
+    await deploy(page);
+    // Subscribe to the Debug feed over /comms first, then inject, then read events (10 s deadline).
+    const ws = new WebSocket(new URL("comms", nodeRed.url).toString().replace(/^http/, "ws"));
+    try {
+      await once(ws, "open", { signal: AbortSignal.timeout(10_000) });
+      ws.send(JSON.stringify({ subscribe: "debug" }));
+      const messages = on(ws, "message", { signal: AbortSignal.timeout(10_000) });
+      const response = await fetch(new URL("inject/redis_instance_inject", nodeRed.url), {
+        method: "POST",
+      });
+      expect(response.ok).toBeTruthy();
+      let payload = null;
+      for await (const [event] of messages) {
+        const parsed = JSON.parse(event.data);
+        const frames = Array.isArray(parsed) ? parsed : [parsed];
+        const frame = frames.find(
+          (item) => item.topic === "debug" && item.data && item.data.id === "redis_instance_debug"
+        );
+        if (frame) {
+          payload = String(frame.data.msg);
+          break;
+        }
+      }
+      expect(payload).toContain("hello");
+    } finally {
+      ws.close();
+    }
+  });
+
+  test("redis-config opens JSON on the Connection tab and keeps JSON out of the env box", async ({
+    page,
+  }) => {
+    nodeRed = await startNodeRed(noauthOptions());
+    await openEditor(page, nodeRed.url);
+    await openRedisConfig(page);
+    await expect(page.locator("#redis-config-tab-connection")).toBeVisible();
+    await expect(page.locator("#redis-config-options-type")).toHaveValue("json");
+    await expect(page.locator("#redis-config-single-password")).toHaveAttribute(
+      "autocomplete",
+      "new-password"
+    );
+    await page.locator("#red-ui-tab-redis-config-tab-options").click();
+    await setSelectValue(page, "#redis-config-options-type", "env");
+    await expect(page.locator("#redis-config-options-raw")).toHaveValue("");
+    await page.locator("#node-config-dialog-cancel").click();
+    await page.locator("#node-config-dialog-edit-form").waitFor({ state: "hidden" });
+  });
+
+  test("redis-config keeps cluster, AWS, and sentinel secrets out of options", async ({ page }) => {
+    nodeRed = await startNodeRed(noauthOptions());
+    await openEditor(page, nodeRed.url);
+
+    async function saved() {
+      await saveConfigDialog(page);
+      return page.evaluate(() => {
+        const node = RED.nodes.node("redis-config-1");
+        return {
+          options: JSON.parse(node.options),
+          secrets: JSON.parse(node.credentials.secrets || "{}"),
+        };
+      });
+    }
+
+    await test.step("Cluster nodes split the password per node and merge it on reopen", async () => {
+      await openRedisConfig(page);
+      await setSelectValue(page, "#redis-config-mode", "cluster");
+      const row = page.locator("#redis-config-cluster-nodes .redis-config-node-password").first();
+      await expect(row).toHaveAttribute("autocomplete", "new-password");
+      await setInputValue(page, "#redis-config-cluster-nodes .redis-config-node-host", "10.0.0.1");
+      await setInputValue(page, "#redis-config-cluster-nodes .redis-config-node-port", "7000");
+      await setInputValue(page, "#redis-config-cluster-nodes .redis-config-node-password", "pw1");
+      const result = await saved();
+      expect(result.options).toEqual([{ host: "10.0.0.1", port: 7000 }]);
+      expect(result.secrets).toEqual({ nodes: ["pw1"] });
+
+      await openRedisConfig(page);
+      await expect(page.locator("#redis-config-mode")).toHaveValue("cluster");
+      await expect(row).toHaveValue("pw1");
+      await page.locator("#node-config-dialog-cancel").click();
+      await page.locator("#node-config-dialog-edit-form").waitFor({ state: "hidden" });
+    });
+
+    await test.step("AWS endpoint accepts a bracketed IPv6 host with a port", async () => {
+      await openRedisConfig(page);
+      await setSelectValue(page, "#redis-config-cluster-provider", "aws");
+      await setInputValue(page, "#redis-config-aws-endpoint", "[::1]:6380");
+      await setInputValue(page, "#redis-config-cluster-password", "aws");
+      const result = await saved();
+      expect(result.options).toEqual([{ host: "::1", port: 6380, dnsLookupStrategy: "identity" }]);
+      expect(result.secrets).toEqual({ nodes: ["aws"] });
+
+      await openRedisConfig(page);
+      // "::1" is not an AWS host name, so the editor shows the node on the manual list.
+      await expect(page.locator("#redis-config-cluster-provider")).toHaveValue("cluster");
+      await expect(page.locator("#redis-config-cluster-nodes .redis-config-node-host")).toHaveValue(
+        "::1"
+      );
+      await page.locator("#node-config-dialog-cancel").click();
+      await page.locator("#node-config-dialog-edit-form").waitFor({ state: "hidden" });
+    });
+
+    await test.step("Sentinel splits the sentinel password", async () => {
+      await openRedisConfig(page);
+      await setSelectValue(page, "#redis-config-mode", "sentinel");
+      await setInputValue(page, "#redis-config-sentinel-nodes .redis-config-node-password", "sp");
+      const result = await saved();
+      expect(result.options.sentinels.length).toBe(1);
+      expect(result.options.sentinelPassword).toBeUndefined();
+      expect(result.secrets.sentinelPassword).toBe("sp");
+    });
+  });
+
+  test("redis-command default command is uppercase SET and the field is required", async ({
+    page,
+  }) => {
+    nodeRed = await startNodeRed(noauthOptions());
+    await openEditor(page, nodeRed.url);
+    // A new node takes its command from the type defaults.
+    await page.evaluate(() => {
+      const defaultCommand = RED.nodes.getType("redis-command").defaults.command.value;
+      RED.nodes.import(
+        [
+          {
+            id: "cmd-fresh",
+            type: "redis-command",
+            z: "flow1",
+            server: "redis-config-1",
+            command: defaultCommand,
+            params: "[]",
+            paramsType: "json",
+            wires: [[]],
+            x: 250,
+            y: 260,
+          },
+        ],
+        { markChanged: true }
+      );
+      RED.view.redraw(true);
+      RED.editor.edit(RED.nodes.node("cmd-fresh"));
+    });
+    await page.waitForSelector("#node-input-command", { state: "visible" });
+    await expect(page.locator("#node-input-command")).toHaveValue("SET");
+    await setInputValue(page, "#node-input-command", "");
+    await expect(page.locator("#node-input-command")).toHaveClass(/input-error/);
+    await page.locator("#node-dialog-cancel").click();
   });
 
   test("redis-command editor accepts and persists an arbitrary command not in the suggestion list", async ({

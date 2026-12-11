@@ -1,23 +1,26 @@
 "use strict";
 
-const path = require("path");
-const fs = require("fs");
-const os = require("os");
-const Redis = require("ioredis");
+// Usage: node scripts/run-deployment-tests.js [deployment ...]
+// With no arguments every deployment runs (plus MemoryDB when MEMORYDB_ENABLED=1); with names,
+// only those run (CI uses this for one matrix job per deployment). TEST_COVERAGE=1 adds
+// runtime (redis.js and lib/) coverage to the summary.
+// TEST_TIER=ci (npm run test:ci) runs only the CI deployments, each with its explicit CI spec
+// list below. A listed spec that does not exist fails the run. Without a tier, every spec runs.
+
+const path = require("node:path");
+const fs = require("node:fs/promises");
+const os = require("node:os");
 const {
   ROOT,
   authEnv,
   authOptions,
   ensureDockerReady,
-  logServerVersion,
   noauthOptions,
-  pullImages,
-  quietRedis,
-  runDeployments,
+  printSummary,
+  pullImagesFor,
+  runDeployment,
   runNodeTest,
-  sleep,
   unauthEnv,
-  waitForRedis,
 } = require("./deployment-runner");
 
 const TOPOLOGY_SPECS = new Set([
@@ -27,222 +30,122 @@ const TOPOLOGY_SPECS = new Set([
   "redis_unix_socket_deployment_spec.js",
 ]);
 
-function standaloneSpecs() {
-  return fs
-    .readdirSync(path.join(ROOT, "test"))
+async function standaloneSpecs() {
+  const names = await fs.readdir(path.join(ROOT, "test"));
+  return names
     .filter((name) => /_spec\.js$/.test(name) && !TOPOLOGY_SPECS.has(name))
     .sort()
     .map((name) => `test/${name}`);
 }
 
-async function waitForCluster() {
-  const deadline = Date.now() + 45000;
-  let lastError;
-  while (Date.now() < deadline) {
-    const client = quietRedis(new Redis(authOptions(7000)));
-    try {
-      const info = await client.cluster("info");
-      if (/cluster_state:ok/.test(info)) {
-        client.disconnect();
-        return;
-      }
-      lastError = new Error(info.trim());
-    } catch (err) {
-      lastError = err;
-    }
-    client.disconnect();
-    await sleep(500);
-  }
-  throw new Error(`Timed out waiting for Cluster: ${lastError && lastError.message}`);
-}
+// Essential specs for GitHub CI (docs/PLAN.md 9.5). The two command matrix specs,
+// redis_status_slow_spec.js, valkey-auth, the Valkey cluster/Sentinel deployments, single-unix
+// and MemoryDB run locally only.
+const CI_SPECS = [
+  "redis_connections_spec.js",
+  "redis_status_spec.js",
+  "redis_in_spec.js",
+  "redis_out_spec.js",
+  "redis_command_spec.js",
+  "redis_lua_spec.js",
+  "redis_closed_input_spec.js",
+  "redis_instance_spec.js",
+  "ioredis_v6_characterization_spec.js",
+  "redis_command_datalist_spec.js",
+];
+// Deployment name -> CI spec list. Deployments not listed here run locally only.
+const CI_TIER = {
+  "single-noauth": CI_SPECS,
+  "valkey-noauth": CI_SPECS,
+  "single-auth": ["redis_credentials_spec.js", "redis_connections_spec.js"],
+  "cluster-auth": ["redis_cluster_deployment_spec.js"],
+  "sentinel-auth": ["redis_sentinel_deployment_spec.js"],
+};
 
-async function waitForSentinel() {
-  const deadline = Date.now() + 45000;
-  let lastError;
-  while (Date.now() < deadline) {
-    const sentinel = quietRedis(
-      new Redis({
-        host: "127.0.0.1",
-        port: 26379,
-        connectTimeout: 500,
-        maxRetriesPerRequest: 1,
-        retryStrategy: null,
-      })
-    );
-    try {
-      const master = await sentinel.call("SENTINEL", "get-master-addr-by-name", "mymaster");
-      if (Array.isArray(master) && master.length === 2) {
-        const redis = quietRedis(new Redis(authOptions(Number(master[1]))));
-        await redis.ping();
-        redis.disconnect();
-        if (await hasPromotableSentinelReplica(sentinel)) {
-          sentinel.disconnect();
-          return;
-        }
-        lastError = new Error("Sentinel has no promotable replica yet");
-      }
-      if (!lastError) {
-        lastError = new Error("Sentinel did not return a master address");
-      }
-    } catch (err) {
-      lastError = err;
-    }
-    sentinel.disconnect();
-    await sleep(500);
+async function applyCiTier(all) {
+  const present = new Set(await fs.readdir(path.join(ROOT, "test")));
+  const missing = [...new Set(Object.values(CI_TIER).flat())].filter((n) => !present.has(n));
+  if (missing.length > 0) {
+    throw new Error(`CI spec file(s) not found in test/: ${missing.join(", ")}`);
   }
-  throw new Error(`Timed out waiting for Sentinel: ${lastError && lastError.message}`);
-}
-
-function sentinelRowToObject(row) {
-  const out = {};
-  for (let i = 0; i < row.length; i += 2) {
-    out[row[i]] = row[i + 1];
-  }
-  return out;
-}
-
-async function hasPromotableSentinelReplica(sentinel) {
-  const rows = await sentinel.call("SENTINEL", "slaves", "mymaster");
-  return rows.map(sentinelRowToObject).some((replica) => {
-    const flags = String(replica.flags || "");
-    return (
-      !flags.includes("s_down") &&
-      !flags.includes("o_down") &&
-      !flags.includes("disconnected") &&
-      replica["master-link-status"] === "ok" &&
-      replica["slave-priority"] !== "0"
-    );
-  });
+  return all
+    .filter((d) => d.name in CI_TIER)
+    .map((d) => ({ ...d, specs: CI_TIER[d.name].map((n) => `test/${n}`) }));
 }
 
 let unixSocketDir;
 
-async function waitForUnixSocket(socketPath) {
-  const deadline = Date.now() + 30000;
-  let lastError;
-  while (Date.now() < deadline) {
-    if (fs.existsSync(socketPath)) {
-      const client = quietRedis(new Redis({ path: socketPath }));
-      try {
-        await client.ping();
-        client.disconnect();
-        return;
-      } catch (err) {
-        lastError = err;
-        client.disconnect();
-      }
-    }
-    await sleep(300);
-  }
-  throw new Error(
-    `Timed out waiting for the Unix socket at ${socketPath}: ${lastError && lastError.message}`
-  );
-}
-
-function requireMemoryDbEnv() {
-  if (process.env.MEMORYDB_ENABLED !== "1") {
-    return null;
-  }
+function missingMemoryDbEnv() {
   const required = ["MEMORYDB_ENDPOINT", "MEMORYDB_PORT", "MEMORYDB_USERNAME", "MEMORYDB_PASSWORD"];
-  const missing = required.filter((name) => !process.env[name]);
-  if (missing.length > 0) {
-    throw new Error(`MEMORYDB_ENABLED=1 but missing: ${missing.join(", ")}`);
-  }
-  return { REDIS_DEPLOYMENT: "memorydb" };
+  return required.filter((name) => !process.env[name]);
 }
 
-async function main() {
-  await ensureDockerReady();
-  pullImages([
-    process.env.REDIS_STANDALONE_IMAGE || "redis:latest",
-    process.env.REDIS_TOPOLOGY_IMAGE || "redis:latest",
-    process.env.VALKEY_STANDALONE_IMAGE || "valkey/valkey:latest",
-    process.env.VALKEY_TOPOLOGY_IMAGE || "valkey/valkey:latest",
-  ]);
+// MemoryDB is a remote, opt-in deployment: no Docker lifecycle, so it has its own runner.
+async function runMemoryDb() {
+  const result = { name: "memorydb", status: "SKIP", startMs: 0, testMs: 0 };
+  if (process.env.MEMORYDB_ENABLED !== "1") {
+    console.log("\n==> memorydb: skipped (MEMORYDB_ENABLED is not 1)");
+    return result;
+  }
+  const missing = missingMemoryDbEnv();
+  if (missing.length > 0) {
+    result.status = "FAIL";
+    result.error = `MEMORYDB_ENABLED=1 but missing: ${missing.join(", ")}`;
+    return result;
+  }
+  console.log("\n==> memorydb: running AWS MemoryDB tests");
+  const started = performance.now();
+  try {
+    const run = await runNodeTest(
+      ["test/memorydb_deployment_spec.js"],
+      { REDIS_DEPLOYMENT: "memorydb" },
+      "memorydb"
+    );
+    Object.assign(result, run, { status: run.code === 0 ? "PASS" : "FAIL" });
+  } catch (err) {
+    result.status = "FAIL";
+    result.error = err.message;
+  }
+  result.testMs = performance.now() - started;
+  return result;
+}
 
-  const deployments = [
-    {
-      name: "single-noauth",
-      env: unauthEnv("single-noauth"),
-      specs: standaloneSpecs(),
-      wait: async () => {
-        await waitForRedis(noauthOptions(), "single-noauth Redis");
-        await logServerVersion(noauthOptions(), "single-noauth", "Redis");
-      },
-    },
-    {
-      name: "single-auth",
-      env: authEnv("single-auth"),
-      specs: standaloneSpecs(),
-      wait: async () => {
-        await waitForRedis(authOptions(), "single-auth Redis");
-        await logServerVersion(authOptions(), "single-auth", "Redis");
-      },
-    },
-    {
-      name: "cluster-auth",
-      env: Object.assign(authEnv("cluster-auth"), {
-        REDIS_CLUSTER_NODES: "127.0.0.1:7000,127.0.0.1:7001",
-      }),
-      specs: ["test/redis_cluster_deployment_spec.js"],
-      wait: async () => {
-        await waitForCluster();
-        await logServerVersion(authOptions(7000), "cluster-auth", "Redis");
-      },
-    },
-    {
-      name: "sentinel-auth",
-      env: Object.assign(authEnv("sentinel-auth"), {
-        REDIS_SENTINELS: "127.0.0.1:26379,127.0.0.1:26380,127.0.0.1:26381",
-        REDIS_SENTINEL_MASTER_NAME: "mymaster",
-      }),
-      specs: ["test/redis_sentinel_deployment_spec.js"],
-      wait: async () => {
-        await waitForSentinel();
-        await logServerVersion(authOptions(), "sentinel-auth", "Redis");
-      },
-    },
-    {
-      name: "valkey-noauth",
-      env: unauthEnv("valkey-noauth"),
-      specs: standaloneSpecs(),
-      wait: async () => {
-        await waitForRedis(noauthOptions(), "valkey-noauth");
-        await logServerVersion(noauthOptions(), "valkey-noauth", "Valkey");
-      },
-    },
-    {
-      name: "valkey-auth",
-      env: authEnv("valkey-auth"),
-      specs: standaloneSpecs(),
-      wait: async () => {
-        await waitForRedis(authOptions(), "valkey-auth");
-        await logServerVersion(authOptions(), "valkey-auth", "Valkey");
-      },
-    },
-    {
-      name: "valkey-cluster-auth",
-      env: Object.assign(authEnv("valkey-cluster-auth"), {
-        REDIS_CLUSTER_NODES: "127.0.0.1:7000,127.0.0.1:7001",
-      }),
-      specs: ["test/redis_cluster_deployment_spec.js"],
-      wait: async () => {
-        await waitForCluster();
-        await logServerVersion(authOptions(7000), "valkey-cluster-auth", "Valkey");
-      },
-    },
-    {
-      name: "valkey-sentinel-auth",
-      env: Object.assign(authEnv("valkey-sentinel-auth"), {
-        REDIS_SENTINELS: "127.0.0.1:26379,127.0.0.1:26380,127.0.0.1:26381",
-        REDIS_SENTINEL_MASTER_NAME: "mymaster",
-      }),
-      specs: ["test/redis_sentinel_deployment_spec.js"],
-      wait: async () => {
-        await waitForSentinel();
-        await logServerVersion(authOptions(), "valkey-sentinel-auth", "Valkey");
-      },
-    },
+const SENTINELS = "127.0.0.1:26379,127.0.0.1:26380,127.0.0.1:26381";
+const CLUSTER_NODES = "127.0.0.1:7000,127.0.0.1:7001";
+
+async function buildDeployments() {
+  const standalone = await standaloneSpecs();
+  const single = (name, engine, auth) => ({
+    name,
+    env: auth ? authEnv(name) : unauthEnv(name),
+    specs: standalone,
+    version: { options: auth ? authOptions() : noauthOptions(), engine },
+  });
+  const cluster = (name, engine) => ({
+    name,
+    env: Object.assign(authEnv(name), { REDIS_CLUSTER_NODES: CLUSTER_NODES }),
+    specs: ["test/redis_cluster_deployment_spec.js"],
+    clusterInit: true,
+    version: { options: authOptions(7000), engine },
+  });
+  const sentinel = (name, engine) => ({
+    name,
+    env: Object.assign(authEnv(name), {
+      REDIS_SENTINELS: SENTINELS,
+      REDIS_SENTINEL_MASTER_NAME: "mymaster",
+    }),
+    specs: ["test/redis_sentinel_deployment_spec.js"],
+    version: { options: authOptions(), engine },
+  });
+  return [
+    single("single-noauth", "Redis", false),
+    single("single-auth", "Redis", true),
+    cluster("cluster-auth", "Redis"),
+    sentinel("sentinel-auth", "Redis"),
+    single("valkey-noauth", "Valkey", false),
+    single("valkey-auth", "Valkey", true),
+    cluster("valkey-cluster-auth", "Valkey"),
+    sentinel("valkey-sentinel-auth", "Valkey"),
     {
       name: "single-unix",
       env: { REDIS_DEPLOYMENT: "single-unix" },
@@ -250,44 +153,65 @@ async function main() {
       // The socket file needs a real shared filesystem path between the container and this
       // host process (Unix sockets, unlike TCP ports, aren't reachable through Docker's
       // network namespace) — a temporary directory bind-mounted in for this one deployment
-      // and removed again afterward, never committed to the repo.
+      // and removed again afterward, never committed to the repo. Readiness is the compose
+      // healthcheck (redis-cli over the socket); the host-side version probe then connects.
       before: async () => {
-        unixSocketDir = fs.mkdtempSync(path.join(os.tmpdir(), "node-red-contrib-redis-unix-"));
-        fs.chmodSync(unixSocketDir, 0o777);
+        unixSocketDir = await fs.mkdtemp(path.join(os.tmpdir(), "node-red-contrib-redis-unix-"));
+        await fs.chmod(unixSocketDir, 0o777);
         process.env.REDIS_UNIX_SOCKET_DIR = unixSocketDir;
         process.env.REDIS_UNIX_SOCKET_PATH = path.join(unixSocketDir, "redis.sock");
       },
-      wait: async () => {
-        await waitForUnixSocket(process.env.REDIS_UNIX_SOCKET_PATH);
-        await logServerVersion(
-          { path: process.env.REDIS_UNIX_SOCKET_PATH },
-          "single-unix",
-          "Redis"
-        );
+      version: {
+        get options() {
+          return { path: process.env.REDIS_UNIX_SOCKET_PATH };
+        },
+        engine: "Redis",
       },
       after: async () => {
         delete process.env.REDIS_UNIX_SOCKET_DIR;
         delete process.env.REDIS_UNIX_SOCKET_PATH;
         if (unixSocketDir) {
-          fs.rmSync(unixSocketDir, { recursive: true, force: true });
+          await fs.rm(unixSocketDir, { recursive: true, force: true });
           unixSocketDir = undefined;
         }
       },
     },
   ];
+}
 
-  await runDeployments(deployments);
+async function main() {
+  try {
+    const ci = process.env.TEST_TIER === "ci";
+    const built = await buildDeployments();
+    const all = ci ? await applyCiTier(built) : built;
+    const requested = process.argv.slice(2);
+    const known = new Set([...all.map((d) => d.name), ...(ci ? [] : ["memorydb"])]);
+    const unknown = requested.filter((name) => !known.has(name));
+    if (unknown.length > 0) {
+      throw new Error(
+        `Unknown deployment(s): ${unknown.join(", ")}. Known: ${[...known].join(", ")}`
+      );
+    }
+    const selected = requested.length ? all.filter((d) => requested.includes(d.name)) : all;
 
-  const memoryDbEnv = requireMemoryDbEnv();
-  if (memoryDbEnv) {
-    console.log("\n==> memorydb: running AWS MemoryDB tests");
-    runNodeTest(["test/memorydb_deployment_spec.js"], memoryDbEnv);
-  } else {
-    console.log("\n==> memorydb: skipped (MEMORYDB_ENABLED is not 1)");
+    if (selected.length > 0) {
+      await ensureDockerReady();
+      await pullImagesFor(selected.map((d) => d.name));
+    }
+
+    const results = [];
+    for (const deployment of selected) {
+      results.push(await runDeployment(deployment));
+    }
+    if (!ci && (!requested.length || requested.includes("memorydb"))) {
+      results.push(await runMemoryDb());
+    }
+    printSummary(results);
+    process.exitCode = results.some((r) => r.status === "FAIL") ? 1 : 0;
+  } catch (err) {
+    console.error(err.stack || err.message || err);
+    process.exitCode = 1;
   }
 }
 
-main().catch((err) => {
-  console.error(err.stack || err.message || err);
-  process.exit(1);
-});
+main();

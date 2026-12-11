@@ -6,45 +6,148 @@ on:
   pull_request:
     branches: [main]
 
+# A pull request has one group and cancels its older run. Each push to main has its own group,
+# so no push run is cancelled or replaced.
+concurrency:
+  group: "ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
   static:
-    name: Static checks
+    name: Static checks and packed install (npm ${{ matrix.npm }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        npm: ["11.21.3", "12.2.3"]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # check-latest: the newest 24.x, at least 24.15 (the npm 12 engines floor), not a cached one.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: "24"
+          check-latest: true
           cache: npm
+      - run: npm install -g --ignore-scripts npm@${{ matrix.npm }}
       - run: npm ci
       - run: npx prettier --check .
+      - run: npm run check:async-style
+      - run: node --test scripts/check-async-style.test.js
+      - run: npm run check:docs
+      - run: node --test scripts/check-docs.test.js scripts/release-notes.test.js
+      - name: Lint the workflows (actionlint 1.7.12, config in .github/actionlint.yaml)
+        if: matrix.npm == '12.2.3'
+        run: >-
+          docker run --rm -v "$PWD":/repo --workdir /repo
+          rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
       - run: npm audit --omit=dev
-      - run: npm pack --dry-run
+      - name: Pack and check the package contents
+        run: |
+          mkdir "$RUNNER_TEMP/pack"
+          npm pack --ignore-scripts --json --pack-destination "$RUNNER_TEMP/pack" > "$RUNNER_TEMP/pack.json"
+          file=$(node .github/scripts/check-pack.cjs "$RUNNER_TEMP/pack.json")
+          echo "PACK_FILE=$RUNNER_TEMP/pack/$file" >> "$GITHUB_ENV"
+      # The tarball installed into a clean Node-RED 5 outside the repository, and the nodes loaded.
+      - name: Smoke test the tarball
+        timeout-minutes: 5
+        run: |
+          mkdir "$RUNNER_TEMP/userdir"
+          cd "$RUNNER_TEMP/userdir"
+          echo '{}' > package.json
+          npm install --ignore-scripts --no-audit --no-fund node-red@5 "$PACK_FILE"
+          timeout 120 node "$GITHUB_WORKSPACE/.github/scripts/smoke.cjs" . "$(node -p "require('$GITHUB_WORKSPACE/package.json').name")"
 
   redis-matrix:
-    name: Redis deployment tests
+    name: Deployment tests (${{ matrix.deployment }})
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        deployment:
+          - single-noauth
+          - single-auth
+          - cluster-auth
+          - sentinel-auth
+          - valkey-noauth
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: "24"
           cache: npm
       - run: npm ci
-      - run: npm test
+      - run: npm run test:ci -- ${{ matrix.deployment }}
+        env:
+          TEST_COVERAGE: "1"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # A stable name with overwrite: rerunning only the failed jobs keeps the data of the
+          # jobs that passed in the first attempt.
+          name: coverage-raw-${{ matrix.deployment }}
+          path: test-results/coverage/${{ matrix.deployment }}/raw
+          if-no-files-found: error
+          overwrite: true
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deployment-logs-${{ matrix.deployment }}-${{ github.run_attempt }}
+          path: test-results/deployment-logs/
+          if-no-files-found: ignore
+
+  # Runtime coverage of redis.js and lib/ over all CI deployments (docs/PLAN.md 6.5). It needs
+  # every matrix job, so a failed job fails it too. The thresholds are the measured combined
+  # value rounded down (docs/TESTING.md records the numbers).
+  coverage:
+    name: Combined runtime coverage
+    needs: redis-matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-raw-*
+          path: coverage-artifacts
+      - name: Merge the raw coverage of every CI deployment
+        run: |
+          mkdir coverage-raw
+          for d in single-noauth single-auth cluster-auth sentinel-auth valkey-noauth; do
+            if ! ls "coverage-artifacts/coverage-raw-$d"/*.json > /dev/null 2>&1; then
+              echo "::error::missing coverage data for deployment $d"
+              exit 1
+            fi
+            cp "coverage-artifacts/coverage-raw-$d"/*.json coverage-raw/
+          done
+      - run: npx c8 report --all --temp-directory coverage-raw --include redis.js --include "lib/**" --reporter text-summary
+      - run: npx c8 check-coverage --all --temp-directory coverage-raw --include redis.js --include "lib/**" --lines 93 --branches 87 --functions 94
 
   editor:
     name: Node-RED editor tests
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: "24"
           cache: npm
       - run: npm ci
       - run: npx playwright install --with-deps chromium
       - run: npm run test:playwright
+      - run: npm run test:playwright:coverage
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deployment-logs-playwright-editor-${{ github.run_attempt }}
+          path: test-results/deployment-logs/
+          if-no-files-found: ignore

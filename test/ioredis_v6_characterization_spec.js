@@ -5,121 +5,70 @@
 // e.g. "xread", never "XREAD"). redis-command dispatches whatever case is saved on the node
 // — the editor now suggests uppercase — so these commands would bypass ioredis's reply
 // legacy-shape mapping without the dispatch layer normalizing their case first (see
-// CASE_SENSITIVE_TRANSFORM_COMMANDS / dispatchCommandName in redis.js).
+// CASE_SENSITIVE_TRANSFORM_COMMANDS / dispatchCommandName in lib/args.js).
 //
-// These tests pin the (ioredis v6, RESP3, legacy reply mapping) reply shapes for HRANDFIELD
+// The first suite pins the (ioredis v6, RESP3, legacy reply mapping) reply shapes for HRANDFIELD
 // WITHVALUES, VSIM WITHSCORES, XREAD, XREADGROUP, and the ten ioredis "sorted-set pair"
 // commands (zdiff/zinter/zpopmax/zpopmin/zunion/zrandmember/zrange/zrangebyscore/zrevrange/
-// zrevrangebyscore), verified to match the pre-upgrade ioredis v5/RESP2 shapes.
-// See docs/superpowers/specs/2026-08-08-ioredis-v6-resp3-unix-socket-release-plan.md.
-
+// zrevrangebyscore), verified to match the pre-upgrade ioredis v5/RESP2 shapes. It runs them
+// through redis-command on the real Node-RED harness; each shape is checked inside the flow.
+// Design history: see CHANGELOG.md (ioredis v6 migration).
 const { describe, it, before, after } = require("node:test");
-const helper = require("node-red-node-test-helper");
-const redisNode = require("../redis.js");
-const { cleanupKeys } = require("./helpers/cleanup");
+const assert = require("node:assert/strict");
+const { on, once } = require("node:events");
 const { directRedis, redisConfigNode } = require("./helpers/deployment");
-const { commandNode, helperNode, invoke, load } = require("./helpers/topology");
+const { startNodeRed } = require("./helpers/node-red");
+const { caseFlow, runBatch } = require("./helpers/topology");
 
-helper.init(require.resolve("node-red"));
-
+const P = "test:t4:v6char:";
 const CONFIG = redisConfigNode("config1", "Local");
+const T = { timeout: 30_000 };
 
-// Looser-than-exact-order assertion: confirms the reply is the legacy FLAT [member, score,
-// member, score, ...] array (not RESP3's nested [[member, score], ...] pairs) and that it
-// carries the right member->value data, without depending on Redis's tie-break ordering.
-function assertFlatPairsContain(result, expectedEntries, compare) {
-  result.should.be.an.Array();
-  result.length.should.equal(expectedEntries.length * 2);
-  const actual = {};
-  for (let i = 0; i < result.length; i += 2) {
-    actual[result[i]] = result[i + 1];
-  }
-  expectedEntries.forEach(([member, value]) => {
-    actual.should.have.property(member);
-    compare(actual[member], value);
+// In-flow check: the reply is the legacy FLAT [member, score, member, score, ...] array (not
+// RESP3's nested pairs) with the right member -> value data, without depending on tie-break
+// order. `approx` compares scores as numbers.
+const PAIRS = `const pairs = (a, expected, approx) => {
+  assert.ok(Array.isArray(a), "expected an array");
+  assert.equal(a.length, expected.length * 2);
+  const got = {};
+  for (let i = 0; i < a.length; i += 2) { got[a[i]] = a[i + 1]; }
+  expected.forEach(([m, v]) => {
+    assert.ok(m in got, "missing " + m);
+    if (approx) {
+      assert.equal(typeof got[m], "string");
+      assert.ok(Math.abs(parseFloat(got[m]) - parseFloat(v)) < 0.0001);
+    } else {
+      assert.equal(got[m], v);
+    }
   });
-}
+};
+`;
 
-function equalString(actual, expected) {
-  actual.should.equal(expected);
-}
+const STREAM_CHECK = (key) => `assert.ok(Array.isArray(msg.payload));
+assert.equal(msg.payload.length, 1);
+assert.equal(msg.payload[0][0], ${JSON.stringify(key)});
+assert.ok(Array.isArray(msg.payload[0][1]));
+same(msg.payload[0][1][0][1], ["f1", "v1"]);`;
 
-function approximatelyEqualScore(actual, expected) {
-  actual.should.be.a.String();
-  parseFloat(actual).should.be.approximately(parseFloat(expected), 0.0001);
-}
+const ab = (id, scores) => ({
+  id,
+  command: id.toUpperCase(),
+  args: (key) => [key, ...scores],
+  setup: (client, key) => client.call("ZADD", key, "1", "a", "2", "b"),
+  expected: [
+    ["a", "1"],
+    ["b", "2"],
+  ],
+});
 
 const SORTED_SET_PAIR_CASES = [
-  {
-    id: "zrange",
-    command: "ZRANGE",
-    setup: (client, key) => client.call("ZADD", key, "1", "a", "2", "b"),
-    args: (key) => [key, "0", "-1", "WITHSCORES"],
-    expected: [
-      ["a", "1"],
-      ["b", "2"],
-    ],
-  },
-  {
-    id: "zrangebyscore",
-    command: "ZRANGEBYSCORE",
-    setup: (client, key) => client.call("ZADD", key, "1", "a", "2", "b"),
-    args: (key) => [key, "-inf", "+inf", "WITHSCORES"],
-    expected: [
-      ["a", "1"],
-      ["b", "2"],
-    ],
-  },
-  {
-    id: "zrevrange",
-    command: "ZREVRANGE",
-    setup: (client, key) => client.call("ZADD", key, "1", "a", "2", "b"),
-    args: (key) => [key, "0", "-1", "WITHSCORES"],
-    expected: [
-      ["a", "1"],
-      ["b", "2"],
-    ],
-  },
-  {
-    id: "zrevrangebyscore",
-    command: "ZREVRANGEBYSCORE",
-    setup: (client, key) => client.call("ZADD", key, "1", "a", "2", "b"),
-    args: (key) => [key, "+inf", "-inf", "WITHSCORES"],
-    expected: [
-      ["a", "1"],
-      ["b", "2"],
-    ],
-  },
-  {
-    id: "zrandmember",
-    command: "ZRANDMEMBER",
-    setup: (client, key) => client.call("ZADD", key, "1", "a", "2", "b"),
-    args: (key) => [key, "2", "WITHSCORES"],
-    expected: [
-      ["a", "1"],
-      ["b", "2"],
-    ],
-  },
-  {
-    id: "zpopmin",
-    command: "ZPOPMIN",
-    setup: (client, key) => client.call("ZADD", key, "1", "a", "2", "b"),
-    args: (key) => [key, "2"],
-    expected: [
-      ["a", "1"],
-      ["b", "2"],
-    ],
-  },
-  {
-    id: "zpopmax",
-    command: "ZPOPMAX",
-    setup: (client, key) => client.call("ZADD", key, "1", "a", "2", "b"),
-    args: (key) => [key, "2"],
-    expected: [
-      ["a", "1"],
-      ["b", "2"],
-    ],
-  },
+  ab("zrange", ["0", "-1", "WITHSCORES"]),
+  ab("zrangebyscore", ["-inf", "+inf", "WITHSCORES"]),
+  ab("zrevrange", ["0", "-1", "WITHSCORES"]),
+  ab("zrevrangebyscore", ["+inf", "-inf", "WITHSCORES"]),
+  ab("zrandmember", ["2", "WITHSCORES"]),
+  ab("zpopmin", ["2"]),
+  ab("zpopmax", ["2"]),
   {
     id: "zdiff",
     command: "ZDIFF",
@@ -156,129 +105,240 @@ const SORTED_SET_PAIR_CASES = [
   },
 ];
 
-function buildFlow() {
-  const flow = [CONFIG];
-  const fixedNodes = [
-    ["hrandfield", "HRANDFIELD"],
-    ["vsim", "VSIM"],
-    ["xread", "XREAD"],
-    ["xreadgroup", "XREADGROUP"],
+// One redis-command row per case; the Function node of each chain checks the exact shape.
+function buildCases(vectorSetsSupported) {
+  const rows = [
+    {
+      id: "hrandfield",
+      command: "HRANDFIELD",
+      payload: [`${P}hash`, "2", "WITHVALUES"],
+      check: `${PAIRS}pairs(msg.payload, [["f1", "v1"], ["f2", "v2"]], false);`,
+    },
+    {
+      id: "xread",
+      command: "XREAD",
+      payload: ["COUNT", "10", "STREAMS", `${P}stream:xread`, "0"],
+      check: STREAM_CHECK(`${P}stream:xread`),
+    },
+    {
+      id: "xreadgroup",
+      command: "XREADGROUP",
+      payload: [
+        "GROUP",
+        "v6chargrp",
+        "cons1",
+        "COUNT",
+        "10",
+        "STREAMS",
+        `${P}stream:xreadgroup`,
+        ">",
+      ],
+      check: STREAM_CHECK(`${P}stream:xreadgroup`),
+    },
   ];
-  fixedNodes.forEach(([id, command]) => {
-    flow.push(commandNode(id, command), helperNode(id));
-  });
-  SORTED_SET_PAIR_CASES.forEach((c) => {
-    flow.push(commandNode(c.id, c.command), helperNode(c.id));
-  });
-  return flow;
+  if (vectorSetsSupported) {
+    rows.push({
+      id: "vsim",
+      command: "VSIM",
+      payload: [`${P}vectorset`, "VALUES", "3", "1", "2", "3", "WITHSCORES"],
+      check: `assert.ok(Array.isArray(msg.payload));
+assert.equal(msg.payload.length, 2);
+assert.equal(msg.payload[0], "elem1");
+assert.equal(typeof msg.payload[1], "string");
+assert.ok(Math.abs(parseFloat(msg.payload[1]) - 1) < 0.001);`,
+    });
+  }
+  for (const c of SORTED_SET_PAIR_CASES) {
+    rows.push({
+      id: c.id,
+      command: c.command,
+      payload: c.args(`${P}zset:${c.id}`),
+      check: `${PAIRS}pairs(msg.payload, ${JSON.stringify(c.expected)}, true);`,
+    });
+  }
+  return rows;
 }
 
 describe("ioredis v6 case-sensitive reply transform characterization", () => {
-  let vectorSetsSupported;
+  let nr;
   let probe;
+  let cases;
 
-  before(async function () {
-    await new Promise((resolve, reject) =>
-      helper.startServer((err) => (err ? reject(err) : resolve()))
+  const run = (ids) =>
+    runBatch(
+      nr,
+      cases.filter((c) => ids.includes(c.id))
     );
-    probe = directRedis();
-    const info = await probe.call("COMMAND", "INFO", "VADD");
-    vectorSetsSupported = info[0] !== null;
-    await load(helper, redisNode, buildFlow());
+
+  before(async () => {
+    nr = await startNodeRed();
+    try {
+      probe = directRedis({ commandTimeout: 10_000 });
+      const vectorSetsSupported = (await probe.call("COMMAND", "INFO", "VADD"))[0] !== null;
+      await probe.hset(`${P}hash`, "f1", "v1", "f2", "v2");
+      await probe.xadd(`${P}stream:xread`, "*", "f1", "v1");
+      await probe.xadd(`${P}stream:xreadgroup`, "*", "f1", "v1");
+      await probe.xgroup("CREATE", `${P}stream:xreadgroup`, "v6chargrp", "0");
+      if (vectorSetsSupported) {
+        await probe.call("VADD", `${P}vectorset`, "VALUES", "3", "1", "2", "3", "elem1");
+      }
+      for (const c of SORTED_SET_PAIR_CASES) {
+        await c.setup(probe, `${P}zset:${c.id}`);
+      }
+      cases = buildCases(vectorSetsSupported);
+      await nr.deploy(caseFlow(CONFIG, cases));
+    } catch (err) {
+      probe?.disconnect();
+      await nr.stop();
+      throw err;
+    }
   });
 
-  after(async function () {
-    probe.disconnect();
-    await helper.unload();
-    await helper.stopServer();
-    await new Promise((resolve, reject) =>
-      cleanupKeys("test:v6char:*", (err) => (err ? reject(err) : resolve()))
-    );
+  after(async () => {
+    try {
+      if (probe) {
+        for (const key of await probe.keys(`${P}*`)) {
+          await probe.del(key);
+        }
+      }
+    } finally {
+      probe?.disconnect();
+      await nr.stop();
+    }
+  });
+
+  it("HRANDFIELD WITHVALUES returns the legacy flat [field, value, ...] array", T, async () => {
+    await run(["hrandfield"]);
+  });
+
+  it("VSIM WITHSCORES returns the legacy flat [member, score, ...] array", T, async (t) => {
+    if (!cases.some((c) => c.id === "vsim")) {
+      t.skip();
+      return;
+    }
+    await run(["vsim"]);
   });
 
   it(
-    "HRANDFIELD WITHVALUES returns the legacy flat [field, value, ...] array",
-    { timeout: 8000 },
-    async function () {
-      const key = "test:v6char:hash";
-      await probe.call("HSET", key, "f1", "v1", "f2", "v2");
-      const result = await invoke(helper, "hrandfield", { payload: [key, "2", "WITHVALUES"] });
-      assertFlatPairsContain(
-        result,
-        [
-          ["f1", "v1"],
-          ["f2", "v2"],
-        ],
-        equalString
-      );
+    "XREAD and XREADGROUP return the legacy nested [[stream, [[id, fields]]]] shape",
+    T,
+    async () => {
+      await run(["xread", "xreadgroup"]);
     }
   );
 
-  it(
-    "VSIM WITHSCORES returns the legacy flat [member, score, ...] array",
-    { timeout: 8000 },
-    async function (t) {
-      if (!vectorSetsSupported) {
-        t.skip();
-        return;
-      }
-      const key = "test:v6char:vectorset";
-      await probe.call("VADD", key, "VALUES", "3", "1", "2", "3", "elem1");
-      const result = await invoke(helper, "vsim", {
-        payload: [key, "VALUES", "3", "1", "2", "3", "WITHSCORES"],
+  for (const c of SORTED_SET_PAIR_CASES) {
+    it(`${c.command} keeps the legacy flat [member, score, ...] array`, T, async () => {
+      await run([c.id]);
+    });
+  }
+});
+
+// ioredis 6.1.1 pins, one test per category (owner decision): numeric precision (P3), the reply
+// shapes of the mapping the node uses, RESP3 with legacy mapping (P8), and SELECT across a
+// reconnect (P5, backs CHANGELOG B7). An ioredis upgrade that changes any of them is noticed here.
+describe("ioredis 6.1 numeric precision, legacy reply shapes and SELECT/reconnect", () => {
+  const clients = [];
+  let admin;
+
+  const deadline = () => ({ signal: AbortSignal.timeout(8000) });
+
+  async function connect(overrides = {}) {
+    const client = directRedis(overrides);
+    client.on("error", () => {});
+    clients.push(client);
+    if (client.status !== "ready") {
+      await once(client, "ready", deadline());
+    }
+    return client;
+  }
+
+  async function currentDb(client) {
+    const info = await client.call("CLIENT", "INFO");
+    return /db=(\d+)/.exec(info)[1];
+  }
+
+  // Kills the client's connection from the admin client and waits for the reconnect `event`.
+  async function killAndWait(client, event) {
+    const id = await client.call("CLIENT", "ID");
+    const events = on(client, event, deadline());
+    await admin.call("CLIENT", "KILL", "ID", String(id));
+    for await (const args of events) {
+      return args;
+    }
+  }
+
+  before(async () => {
+    admin = await connect();
+  });
+
+  after(async () => {
+    clients.forEach((client) => client.disconnect());
+  });
+
+  describe("P3 numeric precision", () => {
+    it("INCRBY returns an exact number up to 2^53-1 and a rounded one beyond", async () => {
+      const client = await connect();
+      const key = `${P}p3:incr`;
+      await client.set(key, "9007199254740990");
+      assert.equal(await client.incrby(key, 1), 9007199254740991);
+      await client.set(key, "9007199254740992");
+      const lossy = await client.incrby(key, 1);
+      assert.equal(typeof lossy, "number");
+      assert.equal(lossy, 9007199254740992); // true value is ...993
+      assert.equal(await client.get(key), "9007199254740993");
+      await client.set(key, "9007199254740992");
+      assert.equal(await client.call("INCRBY", key, 1), 9007199254740992);
+      await client.del(key);
+    });
+  });
+
+  describe("P8 uppercase call() reply shapes per mapping", () => {
+    const MAPPINGS = {
+      legacy: {
+        options: {},
+        zrange: ["a", "1", "b", "2"],
+        hrandfield: ["f1", "v1", "f2", "v2"],
+        stream: (key, id) => [[key, [[id, ["f", "v"]]]]],
+      },
+    };
+
+    for (const [name, expected] of Object.entries(MAPPINGS)) {
+      it(`${name}: XREAD, ZRANGE WITHSCORES and HRANDFIELD WITHVALUES`, async () => {
+        const client = await connect(expected.options);
+        const stream = `${P}p8:stream:${name}`;
+        const zset = `${P}p8:zset:${name}`;
+        const hash = `${P}p8:hash:${name}`;
+        await client.del(stream, zset, hash);
+        const id = await client.xadd(stream, "*", "f", "v");
+        await client.zadd(zset, 1, "a", 2, "b");
+        await client.hset(hash, "f1", "v1", "f2", "v2");
+        assert.deepEqual(
+          await client.call("XREAD", "STREAMS", stream, "0"),
+          expected.stream(stream, id)
+        );
+        assert.deepEqual(await client.call("ZRANGE", zset, 0, -1, "WITHSCORES"), expected.zrange);
+        const fields = await client.call("HRANDFIELD", hash, 2, "WITHVALUES");
+        // HRANDFIELD order is random: check the shape, then compare sorted pairs.
+        const nested = Array.isArray(expected.hrandfield[0]);
+        assert.equal(fields.length, expected.hrandfield.length);
+        assert.equal(
+          fields.every((x) => Array.isArray(x)),
+          nested
+        );
+        const pairs = (r) => (nested ? r : [r.slice(0, 2), r.slice(2, 4)]).map(String).sort();
+        assert.deepEqual(pairs(fields), pairs(expected.hrandfield));
+        await client.del(stream, zset, hash);
       });
-      result.should.be.an.Array();
-      result.length.should.equal(2);
-      result[0].should.equal("elem1");
-      result[1].should.be.a.String();
-      parseFloat(result[1]).should.be.approximately(1, 0.001);
     }
-  );
+  });
 
-  it(
-    "XREAD returns the legacy nested [[stream, [[id, fields]]]] shape",
-    { timeout: 8000 },
-    async function () {
-      const key = "test:v6char:stream:xread";
-      await probe.call("XADD", key, "*", "f1", "v1");
-      const result = await invoke(helper, "xread", {
-        payload: ["COUNT", "10", "STREAMS", key, "0"],
-      });
-      result.should.be.an.Array();
-      result.length.should.equal(1);
-      result[0][0].should.equal(key);
-      result[0][1].should.be.an.Array();
-      result[0][1][0][1].should.eql(["f1", "v1"]);
-    }
-  );
-
-  it(
-    "XREADGROUP returns the legacy nested [[stream, [[id, fields]]]] shape",
-    { timeout: 8000 },
-    async function () {
-      const key = "test:v6char:stream:xreadgroup";
-      await probe.call("XADD", key, "*", "f1", "v1");
-      await probe.call("XGROUP", "CREATE", key, "v6chargrp", "0");
-      const result = await invoke(helper, "xreadgroup", {
-        payload: ["GROUP", "v6chargrp", "cons1", "COUNT", "10", "STREAMS", key, ">"],
-      });
-      result.should.be.an.Array();
-      result.length.should.equal(1);
-      result[0][0].should.equal(key);
-      result[0][1][0][1].should.eql(["f1", "v1"]);
-    }
-  );
-
-  SORTED_SET_PAIR_CASES.forEach((c) => {
-    it(
-      `${c.command} keeps the legacy flat [member, score, ...] array`,
-      { timeout: 8000 },
-      async function () {
-        const key = "test:v6char:zset:" + c.id;
-        await c.setup(probe, key);
-        const result = await invoke(helper, c.id, { payload: c.args(key) });
-        assertFlatPairsContain(result, c.expected, approximatelyEqualScore);
-      }
-    );
+  describe("P5 SELECT and reconnect", () => {
+    it("uppercase call(SELECT) persists across a reconnect", async () => {
+      const client = await connect();
+      await client.call("SELECT", 3);
+      await killAndWait(client, "ready");
+      assert.equal(await currentDb(client), "3");
+    });
   });
 });

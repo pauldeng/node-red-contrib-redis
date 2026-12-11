@@ -1,6 +1,6 @@
 {
   "name": "@pauldeng/node-red-contrib-redis",
-  "version": "3.0.0",
+  "version": "4.0.0",
   "description": "Redis integration nodes for Node-RED with Cluster, Sentinel, streams, pub/sub, commands, Lua, and Redis Functions.",
   "main": "redis.js",
   "publishConfig": {
@@ -8,8 +8,10 @@
   },
   "files": [
     "redis.js",
+    "lib",
     "redis.html",
     "icons",
+    "resources",
     "examples",
     "docs/assets/readme",
     "CHANGELOG.md"
@@ -17,9 +19,14 @@
   "scripts": {
     "prepare": "husky",
     "test": "node scripts/run-deployment-tests.js",
+    "test:ci": "TEST_TIER=ci node scripts/run-deployment-tests.js",
     "test:playwright": "node scripts/run-playwright-tests.js",
+    "test:playwright:coverage": "node --test test/playwright/check-editor-coverage.test.js && node test/playwright/check-editor-coverage.js",
+    "profile": "node --expose-gc scripts/profile.js",
     "test:node": "node --test",
-    "test:node:all": "node --test --test-concurrency=1 test/*_spec.js"
+    "test:node:all": "node --test --test-concurrency=1 test/*_spec.js",
+    "check:async-style": "node scripts/check-async-style.js",
+    "check:docs": "node scripts/check-docs.js"
   },
   "repository": {
     "type": "git",
@@ -54,17 +61,20 @@
     }
   ],
   "engines": {
-    "node": ">=22.9"
+    "node": ">=24"
   },
   "devDependencies": {
+    "acorn": "^8.19.0",
+    "acorn-walk": "^8.3.5",
+    "c8": "^12.0.0",
     "husky": "^9.1.7",
-    "lint-staged": "^17.3.0",
-    "node-red": "^5.0.4",
-    "node-red-node-test-helper": "^0.3.6",
-    "playwright": "^1.62.1",
-    "prettier": "^3.9.6"
+    "lint-staged": "^17.7.0",
+    "node-red": "^5.0.10",
+    "playwright": "^1.65.2",
+    "prettier": "^3.10.2",
+    "v8-to-istanbul": "^9.3.0"
   },
   "dependencies": {
-    "ioredis": "^6.0.0"
+    "ioredis": "^6.1.1"
   }
 }

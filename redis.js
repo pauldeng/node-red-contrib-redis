@@ -1,13 +1,25 @@
+const path = require("node:path");
+const { setTimeout: timerSleep } = require("node:timers/promises"); // async-style: retry backoff, interruptible by AbortSignal
+const { EventEmitter, on, once } = require("node:events");
+const { createConnections, isClusterConnection } = require("./lib/connections");
+const { registerDiagnostics } = require("./lib/diagnostics");
+const {
+  dispatchCommandName,
+  evaluateConnectionOptions,
+  mergeSecrets,
+  parseSecrets,
+  toPairs,
+  xaddFields,
+} = require("./lib/args");
+
 module.exports = function (RED) {
   "use strict";
-  const Redis = require("ioredis");
-  let connections = {};
-  let usedConn = {};
+  const { attachStatusListeners, disconnect, getConn } = createConnections();
 
-  const GRACEFUL_QUIT_TIMEOUT_MS = 2000;
-  const TEST_CONNECTION_TIMEOUT_MS = 10000;
   const BLOCKING_RETRY_BASE_MS = 250;
   const BLOCKING_RETRY_CAP_MS = 5000;
+  // Deadline for one wait on a Lua FUNCTION LOAD; the node's close aborts it earlier.
+  const LUA_LOAD_TIMEOUT_MS = 10_000;
 
   // Equal-jitter capped exponential backoff for supervised blocking-input loops.
   // Never returns 0, so an immediately-rejecting command cannot become a busy loop.
@@ -17,427 +29,10 @@ module.exports = function (RED) {
     return Math.floor(half + Math.random() * half);
   }
 
-  // Interruptible backoff sleep. Stores a canceller on the node so the close
-  // handler can wake a pending retry immediately on redeploy/shutdown.
-  function blockingSleep(ms, node) {
-    return new Promise(function (resolve) {
-      var finish = function () {
-        node._blockingRetryCancel = null;
-        resolve();
-      };
-      var timer = setTimeout(finish, ms);
-      node._blockingRetryCancel = function () {
-        clearTimeout(timer);
-        finish();
-      };
-    });
-  }
-
-  // Attaches ioredis connection-event listeners to drive node.status.
-  // Returns a cleanup function that removes all attached listeners.
-  // onReady is optional; defaults to showing green "connected".
-  function attachStatusListeners(node, client, onReady) {
-    if (typeof client.setMaxListeners === "function") {
-      // Shared config connections can legitimately have many node status listeners.
-      client.setMaxListeners(0);
-    }
-    var _onReady =
-      onReady ||
-      function () {
-        node.status({ fill: "green", shape: "dot", text: "connected" });
-      };
-    var onError = function (e) {
-      node.status({ fill: "red", shape: "ring", text: e.message });
-    };
-    var onClose = function () {
-      node.status({ fill: "yellow", shape: "ring", text: "disconnected" });
-    };
-    var onReconnecting = function () {
-      node.status({ fill: "yellow", shape: "ring", text: "reconnecting" });
-    };
-    var onEnd = function () {
-      node.status({ fill: "red", shape: "ring", text: "disconnected" });
-    };
-
-    client.on("ready", _onReady);
-    client.on("error", onError);
-    client.on("close", onClose);
-    client.on("reconnecting", onReconnecting);
-    client.on("end", onEnd);
-
-    // Set status immediately based on the client's current state (handles shared connections).
-    var s = client.status;
-    if (s === "ready") {
-      _onReady();
-    } else if (s === "end") {
-      onEnd();
-    } else if (s === "reconnecting") {
-      onReconnecting();
-    } else {
-      node.status({ fill: "yellow", shape: "ring", text: "connecting" });
-    }
-
-    return function () {
-      client.removeListener("ready", _onReady);
-      client.removeListener("error", onError);
-      client.removeListener("close", onClose);
-      client.removeListener("reconnecting", onReconnecting);
-      client.removeListener("end", onEnd);
-    };
-  }
-
-  function setDefault(target, key, value) {
-    if (!Object.prototype.hasOwnProperty.call(target, key)) {
-      target[key] = value;
-    }
-    return target;
-  }
-
-  function redactValue(value) {
-    if (typeof value === "string") {
-      try {
-        var url = new URL(value);
-        if (/^rediss?:$/i.test(url.protocol) && url.password) {
-          url.password = "[redacted]";
-          return url.toString();
-        }
-      } catch (e) {}
-      return value;
-    }
-    if (Array.isArray(value)) {
-      return value.map(redactValue);
-    }
-    if (value && typeof value === "object") {
-      var copy = {};
-      Object.keys(value).forEach(function (key) {
-        if (/password|pass|secret|token|auth/i.test(key)) {
-          copy[key] = "[redacted]";
-        } else if (key === "args" && value.name && /^(auth|hello)$/i.test(String(value.name))) {
-          copy[key] = value[key].map(function () {
-            return "[redacted]";
-          });
-        } else {
-          copy[key] = redactValue(value[key]);
-        }
-      });
-      return copy;
-    }
-    return value;
-  }
-
-  function safeStringify(value) {
-    try {
-      return JSON.stringify(value, null, 2);
-    } catch (e) {
-      return String(value);
-    }
-  }
-
-  function serializeError(err) {
-    var out = {
-      name: err && err.name,
-      message: err && err.message,
-      stack: err && err.stack,
-    };
-    Object.getOwnPropertyNames(err || {}).forEach(function (key) {
-      if (!Object.prototype.hasOwnProperty.call(out, key)) {
-        out[key] = err[key];
-      }
-    });
-    return redactValue(out);
-  }
-
-  function addVerboseLog(log, message, data) {
-    var entry = {
-      at: new Date().toISOString(),
-      message: message,
-    };
-    if (data !== undefined) {
-      entry.data = data;
-    }
-    log.push(entry);
-  }
-
-  function withTimeout(promise, label) {
-    var timer;
-    return Promise.race([
-      promise,
-      new Promise(function (_resolve, reject) {
-        timer = setTimeout(function () {
-          reject(new Error(label + " timed out after " + TEST_CONNECTION_TIMEOUT_MS + "ms"));
-        }, TEST_CONNECTION_TIMEOUT_MS);
-      }),
-    ]).finally(function () {
-      clearTimeout(timer);
-    });
-  }
-
-  function buildClusterClient(clusterOptions, clientOptions) {
-    if (Array.isArray(clusterOptions)) {
-      var identityNode = clusterOptions.find(function (nodeOptions) {
-        return nodeOptions && nodeOptions.dnsLookupStrategy === "identity";
-      });
-      var authNode = clusterOptions.find(function (nodeOptions) {
-        return (
-          nodeOptions &&
-          (nodeOptions.username ||
-            nodeOptions.password ||
-            Object.prototype.hasOwnProperty.call(nodeOptions, "tls"))
-        );
-      });
-      var startupNodes = clusterOptions.map(function (nodeOptions) {
-        var startupNode = Object.assign({}, nodeOptions);
-        delete startupNode.dnsLookupStrategy;
-        return startupNode;
-      });
-
-      var clusterClientOptions = Object.assign({}, clientOptions || {});
-      if (authNode) {
-        clusterClientOptions.redisOptions = Object.assign(
-          {},
-          clusterClientOptions.redisOptions || {}
-        );
-        if (authNode.username) {
-          clusterClientOptions.redisOptions.username = authNode.username;
-        }
-        if (authNode.password) {
-          clusterClientOptions.redisOptions.password = authNode.password;
-        }
-        if (Object.prototype.hasOwnProperty.call(authNode, "tls")) {
-          clusterClientOptions.redisOptions.tls = authNode.tls === true ? {} : authNode.tls;
-        }
-      }
-
-      if (identityNode) {
-        clusterClientOptions.dnsLookup = function (address, callback) {
-          callback(null, address);
-        };
-        clusterClientOptions.redisOptions = clusterClientOptions.redisOptions || {};
-        if (!Object.prototype.hasOwnProperty.call(clusterClientOptions.redisOptions, "tls")) {
-          clusterClientOptions.redisOptions.tls = {};
-        }
-      }
-
-      return new Redis.Cluster(startupNodes, clusterClientOptions);
-    }
-    if (clientOptions) {
-      return new Redis.Cluster(clusterOptions, clientOptions);
-    }
-    return new Redis.Cluster(clusterOptions);
-  }
-
-  function isClusterConnection(options, cluster) {
-    return cluster === true || cluster === "true" || Array.isArray(options);
-  }
-
-  function buildRedisClient(options, cluster) {
-    if (isClusterConnection(options, cluster)) {
-      return buildClusterClient(options);
-    }
-    return new Redis(options);
-  }
-
-  function testRedisOptions(base) {
-    var options = Object.assign({}, base || {});
-    setDefault(options, "connectTimeout", 5000);
-    setDefault(options, "maxRetriesPerRequest", 1);
-    setDefault(options, "retryStrategy", null);
-    setDefault(options, "showFriendlyErrorStack", true);
-    setDefault(options, "lazyConnect", true);
-    return options;
-  }
-
-  function buildTestRedisClient(options, cluster) {
-    var redisOptions = testRedisOptions({});
-    if (isClusterConnection(options, cluster)) {
-      return buildClusterClient(options, {
-        lazyConnect: true,
-        slotsRefreshTimeout: 5000,
-        redisOptions: redisOptions,
-      });
-    }
-    if (typeof options === "string") {
-      return new Redis(options, redisOptions);
-    }
-    return new Redis(testRedisOptions(options));
-  }
-
-  function attachVerboseRedisLogs(client, log) {
-    var listeners = {};
-    ["wait", "connecting", "connect", "ready", "close", "reconnecting", "end"].forEach(
-      function (eventName) {
-        listeners[eventName] = function (value) {
-          addVerboseLog(log, "redis event: " + eventName, value);
-        };
-        client.on(eventName, listeners[eventName]);
-      }
-    );
-    listeners.error = function (err) {
-      addVerboseLog(log, "redis event: error", serializeError(err));
-    };
-    client.on("error", listeners.error);
-    return function () {
-      Object.keys(listeners).forEach(function (eventName) {
-        client.removeListener(eventName, listeners[eventName]);
-      });
-    };
-  }
-
-  function normalizeEnvName(value) {
-    var name = String(value || "").trim();
-    var match = name.match(/^\${([^}]+)}$/);
-    return match ? match[1] : name;
-  }
-
-  function evaluateConnectionOptions(value, valueType, node) {
-    valueType = valueType || "json";
-    if (valueType === "env") {
-      var envName = normalizeEnvName(value);
-      if (!envName) {
-        var missingNameError = new Error("Environment variable name is required");
-        missingNameError.statusCode = 400;
-        throw missingNameError;
-      }
-      var envValue =
-        typeof RED.util.getSetting === "function"
-          ? RED.util.getSetting(node, envName)
-          : process.env[envName];
-      if (envValue === undefined) {
-        var envError = new Error("Environment variable " + envName + " is not set");
-        envError.statusCode = 400;
-        throw envError;
-      }
-      value = envValue;
-    }
-    if (typeof value === "string") {
-      try {
-        return JSON.parse(value);
-      } catch (e) {
-        if (valueType === "env") {
-          return value;
-        }
-        e.statusCode = 400;
-        e.message = "Invalid Redis connection JSON: " + e.message;
-        throw e;
-      }
-    }
-    return value;
-  }
-
-  async function testRedisConnection(options, cluster) {
-    var log = [];
-    var started = Date.now();
-    var client;
-    var removeVerboseLogs = function () {};
-    var quitCompleted = false;
-    try {
-      addVerboseLog(log, "creating temporary Redis client", {
-        cluster: !!cluster,
-        options: redactValue(options),
-      });
-      client = buildTestRedisClient(options, cluster);
-      removeVerboseLogs = attachVerboseRedisLogs(client, log);
-      if (client.status !== "ready") {
-        addVerboseLog(log, "connecting");
-        await withTimeout(client.connect(), "Redis connection");
-      }
-      addVerboseLog(log, "sending PING");
-      var response = await withTimeout(client.ping(), "Redis PING");
-      addVerboseLog(log, "received PING response", response);
-      if (response !== "PONG") {
-        throw new Error("Expected PONG from Redis PING, got " + response);
-      }
-      addVerboseLog(log, "disconnecting with QUIT");
-      await gracefulQuit(client);
-      quitCompleted = true;
-      addVerboseLog(log, "graceful disconnect complete");
-      return {
-        success: true,
-        response: response,
-        message: "Connection test passed: PING -> " + response,
-        durationMs: Date.now() - started,
-        log: log,
-      };
-    } catch (err) {
-      addVerboseLog(log, "connection test failed", serializeError(err));
-      err.connectionTestLog = log;
-      err.connectionTestOptions = redactValue(options);
-      throw err;
-    } finally {
-      if (client && !quitCompleted) {
-        try {
-          addVerboseLog(log, "disconnecting after failed test");
-          await gracefulQuit(client);
-          addVerboseLog(log, "disconnect after failed test complete");
-        } catch (e) {
-          addVerboseLog(log, "disconnect after failed test failed", serializeError(e));
-          try {
-            client.disconnect();
-          } catch (_) {}
-        }
-      }
-      removeVerboseLogs();
-    }
-  }
-
-  function logConnectionTestError(node, payload) {
-    var text = [
-      "redis-config test connection failed",
-      "message: " + payload.message,
-      "options: " + safeStringify(payload.options),
-      "log: " + safeStringify(payload.log),
-      "error: " + safeStringify(payload.error),
-    ].join("\n");
-    if (node && typeof node.error === "function") {
-      node.error(text, {
-        topic: "redis-config test connection",
-        payload: payload,
-      });
-    }
-  }
-
-  // Secret merge for redis-config. MUST stay in sync with mergeSecrets in
-  // redis.html (editor): same paths — single/sentinel `password`, sentinel
-  // `sentinelPassword`, cluster per-node `nodes[i]`. extractSecrets lives only
-  // in the editor (oneditsave); the runtime only re-injects credentials.
-  function mergeSecrets(options, secrets) {
-    if (!secrets || typeof secrets !== "object") {
-      return options;
-    }
-    if (Array.isArray(options)) {
-      if (Array.isArray(secrets.nodes)) {
-        secrets.nodes.forEach(function (pw, i) {
-          if (pw && options[i]) {
-            options[i].password = pw;
-          }
-        });
-      }
-      return options;
-    }
-    if (options && typeof options === "object") {
-      if (Array.isArray(options.sentinels)) {
-        if (secrets.password) {
-          options.password = secrets.password;
-        }
-        if (secrets.sentinelPassword) {
-          options.sentinelPassword = secrets.sentinelPassword;
-        }
-      } else if (secrets.password) {
-        options.password = secrets.password;
-      }
-    }
-    return options;
-  }
-
-  function parseSecrets(value) {
-    if (!value) {
-      return {};
-    }
-    try {
-      return JSON.parse(value) || {};
-    } catch (e) {
-      return {};
-    }
+  // Interruptible backoff sleep: the node's close handler aborts the signal, which rejects
+  // with an AbortError that the retry loops catch.
+  async function blockingSleep(ms, signal) {
+    await timerSleep(ms, undefined, { signal });
   }
 
   function RedisConfig(n) {
@@ -446,7 +41,12 @@ module.exports = function (RED) {
     this.cluster = isClusterConnection(undefined, n.cluster);
     this.optionsType = n.optionsType || "json";
     try {
-      this.options = evaluateConnectionOptions(n.options, this.optionsType, this);
+      this.options = evaluateConnectionOptions(
+        n.options,
+        this.optionsType,
+        this,
+        RED.util.getSetting
+      );
       if (this.optionsType !== "env") {
         this.options = mergeSecrets(
           this.options,
@@ -465,32 +65,7 @@ module.exports = function (RED) {
     },
   });
 
-  RED.httpAdmin.post(
-    "/redis-config/test",
-    RED.auth.needsPermission("redis-config.write"),
-    async function (req, res) {
-      var body = req.body || {};
-      var node = body.id ? RED.nodes.getNode(body.id) : null;
-      try {
-        var options = evaluateConnectionOptions(body.options, body.optionsType, node);
-        var result = await testRedisConnection(options, isClusterConnection(options, body.cluster));
-        res.json(result);
-      } catch (err) {
-        var statusCode = err.statusCode || 500;
-        var payload = {
-          success: false,
-          message: "Connection test failed: " + (err.message || String(err)),
-          error: serializeError(err),
-          options: err.connectionTestOptions || redactValue(body.options),
-          log: err.connectionTestLog || [],
-        };
-        if (statusCode >= 500) {
-          logConnectionTestError(node, payload);
-        }
-        res.status(statusCode).json(payload);
-      }
-    }
-  );
+  registerDiagnostics(RED);
 
   function RedisIn(n) {
     RED.nodes.createNode(this, n);
@@ -502,20 +77,95 @@ module.exports = function (RED) {
     this.consumername = n.consumername;
     this.obj = n.obj;
     this.timeout = n.timeout;
+    this.drain = n.drain === "batch" ? "batch" : "single"; // flows saved before 4.0.0 have none
+    // Empty means the default 100. Only a number or a string of digits can be valid.
+    this.batchsize =
+      n.batchsize == null || n.batchsize === ""
+        ? 100
+        : typeof n.batchsize === "number" ||
+            (typeof n.batchsize === "string" && /^\d+$/.test(n.batchsize))
+          ? Number(n.batchsize)
+          : NaN;
     let node = this;
+
+    // Validate before getConn so a bad configuration never opens a connection.
+    let stream, lastid;
+    if (node.command === "xreadgroup") {
+      // Stream IDs (">", "$", "0", "123-0") can never contain a colon, so splitting at
+      // the FINAL colon is an unambiguous, fully backward-compatible separator: it lets
+      // the stream key itself contain colons (e.g. "app:events:log") while a plain
+      // single-colon topic behaves exactly as before.
+      const topic = String(node.topic ?? "");
+      const lastColonIdx = topic.lastIndexOf(":");
+      stream = lastColonIdx >= 0 ? topic.slice(0, lastColonIdx) : "";
+      lastid = lastColonIdx >= 0 ? topic.slice(lastColonIdx + 1) : "";
+      if (!stream || !lastid) {
+        node.error(
+          'redis-in xreadgroup: Topic must be "<stream-key>:<id>" with both parts non-empty (got "' +
+            topic +
+            '").'
+        );
+        node.status({ fill: "red", shape: "ring", text: "invalid topic" });
+        return;
+      }
+    }
+    // An absent or empty timeout means 0 (block without limit). Redis accepts a fraction.
+    let blockTimeout = 0;
+    if (!["subscribe", "psubscribe", "xreadgroup"].includes(node.command)) {
+      blockTimeout = node.timeout == null || node.timeout === "" ? 0 : Number(node.timeout);
+      if (!Number.isFinite(blockTimeout) || blockTimeout < 0) {
+        node.error(
+          "redis-in " +
+            node.command +
+            ": Timeout must be a number of seconds, 0 or more (got " +
+            JSON.stringify(node.timeout) +
+            ")."
+        );
+        node.status({ fill: "red", shape: "ring", text: "invalid timeout" });
+        return;
+      }
+    }
+
+    const popFollowUp = { blpop: "lpop", brpop: "rpop", bzpopmin: "zpopmin", bzpopmax: "zpopmax" }[
+      node.command
+    ];
+    const batch = popFollowUp !== undefined && node.drain === "batch";
+    if (
+      batch &&
+      !(Number.isInteger(node.batchsize) && node.batchsize >= 2 && node.batchsize <= 1000)
+    ) {
+      node.error(
+        "redis-in " +
+          node.command +
+          ": Batch size must be a whole number from 2 to 1000 (got " +
+          JSON.stringify(n.batchsize) +
+          ")."
+      );
+      node.status({ fill: "red", shape: "ring", text: "invalid batch size" });
+      return;
+    }
+
     let client = getConn(this.server, n.id);
     let running = true;
+    const retry = new AbortController();
 
-    let removeListeners = attachStatusListeners(node, client);
+    // The last failure was the batch follow-up pop. Only a working follow-up clears it, and
+    // "connected" stays hidden while it is set.
+    let followUpFailed = false;
+    let removeListeners = attachStatusListeners(node, client, () =>
+      node.status(
+        followUpFailed
+          ? { fill: "yellow", shape: "ring", text: "retrying" }
+          : { fill: "green", shape: "dot", text: "connected" }
+      )
+    );
 
     node.on("close", async (undeploy, done) => {
       removeListeners();
       client.removeListener("ready", subscribeTopic);
       node.status({});
       running = false;
-      if (node._blockingRetryCancel) {
-        node._blockingRetryCancel();
-      }
+      retry.abort();
       // Blocking commands (BLPOP/XREADGROUP BLOCK 0) queue QUIT behind themselves
       // and never release the socket — skip QUIT and disconnect immediately so the
       // in-flight command errors, the while loop sees !running and exits cleanly.
@@ -530,6 +180,9 @@ module.exports = function (RED) {
     const subscribeTopic = async function () {
       try {
         await client[node.command](node.topic);
+        if (running) {
+          node.status({ fill: "green", shape: "dot", text: "subscribed" });
+        }
       } catch (err) {
         if (!running) {
           return;
@@ -571,103 +224,88 @@ module.exports = function (RED) {
       }
     };
 
+    // JSON-parse a pub/sub message when obj is set; fall back to the raw string.
+    const parse = function (message) {
+      if (!node.obj) {
+        return message;
+      }
+      try {
+        return JSON.parse(message);
+      } catch (err) {
+        return message;
+      }
+    };
+
     if (node.command === "psubscribe") {
       client.on("pmessage", function (pattern, channel, message) {
-        var payload = null;
-        try {
-          if (node.obj) {
-            payload = JSON.parse(message);
-          } else {
-            payload = message;
-          }
-        } catch (err) {
-          payload = message;
-        } finally {
-          node.send({
-            pattern: pattern,
-            topic: channel,
-            payload: payload,
-          });
-        }
+        if (!running) return;
+        node.send({ pattern: pattern, topic: channel, payload: parse(message) });
       });
       runInitialSubscribe();
     } else if (node.command === "subscribe") {
       client.on("message", function (channel, message) {
-        var payload = null;
-        try {
-          if (node.obj) {
-            payload = JSON.parse(message);
-          } else {
-            payload = message;
-          }
-        } catch (err) {
-          payload = message;
-        } finally {
-          node.send({
-            topic: channel,
-            payload: payload,
-          });
-        }
+        if (!running) return;
+        node.send({ topic: channel, payload: parse(message) });
       });
       runInitialSubscribe();
     } else if (node.command === "xreadgroup") {
-      // Stream IDs (">", "$", "0", "123-0") can never contain a colon, so splitting at
-      // the FINAL colon is an unambiguous, fully backward-compatible separator: it lets
-      // the stream key itself contain colons (e.g. "app:events:log") while a plain
-      // single-colon topic behaves exactly as before.
-      const lastColonIdx = node.topic.lastIndexOf(":");
-      const stream = lastColonIdx >= 0 ? node.topic.slice(0, lastColonIdx) : "";
-      const lastid = lastColonIdx >= 0 ? node.topic.slice(lastColonIdx + 1) : "";
-      if (!stream || !lastid) {
-        node.error(
-          'redis-in xreadgroup: Topic must be "<stream-key>:<id>" with both parts non-empty (got "' +
-            node.topic +
-            '").'
-        );
-        node.status({ fill: "red", shape: "ring", text: "invalid topic" });
-        return;
-      }
       (async () => {
         let attempt = 0;
+        // An id other than ">" reads this consumer's pending list. Redis ignores BLOCK for
+        // it and returns at once, so replay it in batches, advancing the id, then follow ">".
+        let id = lastid;
         while (running) {
           try {
             const data = await client.xreadgroup(
               "GROUP",
               node.groupname,
               node.consumername,
+              "COUNT",
+              100,
               "BLOCK",
               0,
               "STREAMS",
               stream,
-              lastid
+              id
             );
+            if (!running) return;
             if (attempt > 0) {
               node.status({ fill: "green", shape: "dot", text: "connected" });
             }
             attempt = 0;
+            let received = 0;
+            let lastMessageId = id;
             if (data) {
-              data.forEach(function (streamResult) {
+              toPairs(data).forEach(function (streamResult) {
                 const streamName = streamResult[0];
-                const messages = streamResult[1];
+                const messages = toPairs(streamResult[1]);
                 messages.forEach(function (message) {
                   const messageId = message[0];
-                  const keyValues = message[1];
-                  let payload;
-                  if (node.obj) {
-                    payload = {};
-                    for (let i = 0; i < keyValues.length; i += 2) {
-                      payload[keyValues[i]] = keyValues[i + 1];
-                    }
+                  const body = message[1];
+                  received += 1;
+                  lastMessageId = messageId;
+                  const msg = { stream: streamName, messageId: messageId };
+                  if (body == null) {
+                    // A pending entry that XDEL removed has no body.
+                    msg.payload = null;
+                    msg.deleted = true;
                   } else {
-                    payload = keyValues;
+                    const keyValues = Array.isArray(body) ? body : toPairs(body).flat();
+                    if (node.obj) {
+                      msg.payload = {};
+                      for (let i = 0; i < keyValues.length; i += 2) {
+                        msg.payload[keyValues[i]] = keyValues[i + 1];
+                      }
+                    } else {
+                      msg.payload = keyValues;
+                    }
                   }
-                  node.send({
-                    stream: streamName,
-                    messageId: messageId,
-                    payload: payload,
-                  });
+                  node.send(msg);
                 });
               });
+            }
+            if (id !== ">") {
+              id = received > 0 ? lastMessageId : ">";
             }
           } catch (err) {
             if (!running) return;
@@ -684,53 +322,94 @@ module.exports = function (RED) {
               node.warn("redis-in xreadgroup error, retrying: " + err.message);
             }
             node.status({ fill: "yellow", shape: "ring", text: "retrying" });
-            await blockingSleep(blockingBackoffDelay(attempt), node);
+            try {
+              await blockingSleep(blockingBackoffDelay(attempt), retry.signal);
+            } catch (abort) {
+              return;
+            }
           }
         }
       })();
     } else {
+      // data: [key, value] or, for bzpopmin/bzpopmax, [key, member, score]
+      const deliver = (data) => {
+        if (!running) return;
+        let payload = null;
+        const topic = data[0] || node.topic;
+        try {
+          if (node.command === "bzpopmin" || node.command === "bzpopmax") {
+            let member = data[1];
+            if (node.obj) {
+              try {
+                member = JSON.parse(data[1]);
+              } catch (e) {}
+            }
+            payload = { member: member, score: parseFloat(data[2]) };
+          } else if (node.obj) {
+            payload = JSON.parse(data[1]);
+          } else {
+            payload = data[1];
+          }
+        } catch (err) {
+          payload = data[1];
+        } finally {
+          node.send({ topic: topic, payload: payload });
+        }
+      };
       (async () => {
         let attempt = 0;
         while (running) {
+          let failing = node.command;
           try {
-            const data = await client[node.command](node.topic, Number(node.timeout));
-            if (attempt > 0) {
-              node.status({ fill: "green", shape: "dot", text: "connected" });
-            }
-            attempt = 0;
+            const data = await client[node.command](node.topic, blockTimeout);
+            if (!running) return;
             if (data !== null && data.length >= 2) {
-              var payload = null;
-              var topic = data[0] || node.topic;
-              try {
-                if (node.command === "bzpopmin" || node.command === "bzpopmax") {
-                  // data: [key, member, score]
-                  let member = data[1];
-                  if (node.obj) {
-                    try {
-                      member = JSON.parse(data[1]);
-                    } catch (e) {}
+              deliver(data);
+              if (batch) {
+                // One non-blocking call takes the backlog. The node blocks on one key only,
+                // so use node.topic: data[0] has the keyPrefix already and ioredis would add
+                // it again. Replies with a count:
+                // - LPOP/RPOP: an array of values, or null for an empty list
+                // - ZPOPMIN/ZPOPMAX: flat [member, score, ...] (legacy mapping) or nested
+                //   [[member, score], ...] (replyMapping "resp3"), [] when empty
+                failing = node.command + " follow-up " + popFollowUp.toUpperCase();
+                const more = await client[popFollowUp](node.topic, node.batchsize - 1);
+                if (!running) return;
+                const sorted = popFollowUp.startsWith("z");
+                const items = Array.isArray(more) ? more : [];
+                if (sorted && !Array.isArray(items[0])) {
+                  // flat to pairs
+                  for (let i = 0; i < items.length; i += 2) {
+                    deliver([data[0], items[i], items[i + 1]]);
                   }
-                  payload = { member: member, score: parseFloat(data[2]) };
-                } else if (node.obj) {
-                  payload = JSON.parse(data[1]);
                 } else {
-                  payload = data[1];
+                  for (const item of items) {
+                    deliver(sorted ? [data[0], item[0], item[1]] : [data[0], item]);
+                  }
                 }
-              } catch (err) {
-                payload = data[1];
-              } finally {
-                node.send({
-                  topic: topic,
-                  payload: payload,
-                });
               }
+            }
+            if (batch && data !== null) {
+              followUpFailed = false; // the follow-up worked
+            }
+            // An idle timeout (empty reply) proves nothing while the follow-up still fails.
+            if (!followUpFailed) {
+              if (attempt > 0) {
+                node.status({ fill: "green", shape: "dot", text: "connected" });
+              }
+              attempt = 0;
             }
           } catch (e) {
             if (!running) break;
+            followUpFailed ||= failing !== node.command;
             attempt += 1;
-            node.warn("redis-in " + node.command + " error, retrying: " + e.message);
+            node.warn("redis-in " + failing + " error, retrying: " + e.message);
             node.status({ fill: "yellow", shape: "ring", text: "retrying" });
-            await blockingSleep(blockingBackoffDelay(attempt), node);
+            try {
+              await blockingSleep(blockingBackoffDelay(attempt), retry.signal);
+            } catch (abort) {
+              return;
+            }
           }
         }
       })();
@@ -751,8 +430,12 @@ module.exports = function (RED) {
     let id = n.server;
     let client = getConn(this.server, id);
     let removeListeners = attachStatusListeners(node, client);
+    // Set first in the close handler: a late Redis reply of a closed node reaches no wire, Catch or
+    // Complete node, so the input handler returns without send() or done().
+    let closed = false;
 
     node.on("close", async function (done) {
+      closed = true;
       removeListeners();
       node.status({});
       await disconnect(id);
@@ -761,17 +444,10 @@ module.exports = function (RED) {
     });
 
     node.on("input", async function (msg, send, done) {
+      // An input that was already routed when close started: no command, no send and no done(),
+      // because done() would still trigger a Catch or Complete node.
+      if (closed) return;
       var topic;
-      send =
-        send ||
-        function () {
-          node.send.apply(node, arguments);
-        };
-      done =
-        done ||
-        function (err) {
-          if (err) node.error(err, msg);
-        };
       if (msg.topic !== undefined && msg.topic !== "") {
         topic = msg.topic;
       } else {
@@ -782,16 +458,7 @@ module.exports = function (RED) {
       } else {
         try {
           if (node.command === "xadd") {
-            let fields;
-            const p = msg.payload;
-            if (p && typeof p === "object" && !Array.isArray(p)) {
-              fields = Object.entries(p).reduce((acc, pair) => acc.concat(pair), []);
-            } else if (Array.isArray(p)) {
-              fields = p;
-            } else {
-              fields = ["value", p != null ? String(p) : ""];
-            }
-            await client.xadd(topic, "*", ...fields);
+            await client.xadd(topic, "*", ...xaddFields(msg.payload));
           } else if (node.command === "zadd") {
             const p = msg.payload;
             if (p && typeof p === "object" && !Array.isArray(p) && "score" in p) {
@@ -808,49 +475,16 @@ module.exports = function (RED) {
           } else {
             await client[node.command](topic, msg.payload);
           }
+          if (closed) return; // no done(): it would still trigger a Complete node
           done();
         } catch (err) {
+          if (closed) return;
           done(err);
         }
       }
     });
   }
   RED.nodes.registerType("redis-out", RedisOut);
-
-  // ioredis registers several command-specific argument and reply transforms under the exact
-  // lowercase command name only (ioredis Command.js / replyTransformers.js): HSET/HMSET/MSET/
-  // MSETNX's field-value object argument mapping, and — guarding RESP3's native map/pair
-  // replies back into the pre-v6 flat "legacy" shape — HRANDFIELD's WITHVALUES pairs, VSIM's
-  // WITHSCORES pairs, XREAD/XREADGROUP's per-stream entries, and the ten ioredis sorted-set
-  // "pair" commands' WITHSCORES pairs. The editor now saves and suggests uppercase command
-  // names, so dispatch through the lowercase spelling whenever the saved command
-  // case-insensitively matches one of these — for every other command (including HGETALL,
-  // whose case-sensitive *reply* transformer is deliberately bypassed by this node today) the
-  // saved command is sent unchanged.
-  const CASE_SENSITIVE_TRANSFORM_COMMANDS = new Set([
-    "hset",
-    "hmset",
-    "mset",
-    "msetnx",
-    "hrandfield",
-    "vsim",
-    "xread",
-    "xreadgroup",
-    "zdiff",
-    "zinter",
-    "zpopmax",
-    "zpopmin",
-    "zunion",
-    "zrandmember",
-    "zrange",
-    "zrangebyscore",
-    "zrevrange",
-    "zrevrangebyscore",
-  ]);
-  function dispatchCommandName(command) {
-    var lower = String(command).toLowerCase();
-    return CASE_SENSITIVE_TRANSFORM_COMMANDS.has(lower) ? lower : command;
-  }
 
   function RedisCmd(n) {
     RED.nodes.createNode(this, n);
@@ -863,10 +497,32 @@ module.exports = function (RED) {
     this.block = n.block || false;
     let id = this.block ? n.id : n.server;
 
+    // Parsed once; a parse error is reported only when a message actually uses Params.
+    const command = dispatchCommandName(node.command);
+    let staticArgs = [];
+    let paramsError = null;
+    if (node.params && node.params !== "" && node.params !== "[]" && node.params !== "{}") {
+      try {
+        // A saved `null` Params retains its historical meaning of "no static argument";
+        // passed through as-is, ioredis would stringify it into a literal empty-string
+        // argument instead.
+        const parsed = JSON.parse(node.params);
+        staticArgs = parsed === null ? [] : [parsed];
+      } catch (e) {
+        paramsError = new Error("redis-command: configured Params is not valid JSON: " + e.message);
+      }
+    }
+    // SELECT on the shared connection changes the database for every node on the config.
+    let selectWarning = !node.block && String(node.command).toLowerCase() === "select";
+
     let client = getConn(this.server, id);
     let removeListeners = attachStatusListeners(node, client);
+    // Set first in the close handler: a late Redis reply of a closed node reaches no wire, Catch or
+    // Complete node, so the input handler returns without send() or done().
+    let closed = false;
 
     node.on("close", async function (done) {
+      closed = true;
       removeListeners();
       node.status({});
       await disconnect(id, node.block);
@@ -875,17 +531,10 @@ module.exports = function (RED) {
     });
 
     node.on("input", async function (msg, send, done) {
+      // An input that was already routed when close started: no command, no send and no done(),
+      // because done() would still trigger a Catch or Complete node.
+      if (closed) return;
       let topic = undefined;
-      send =
-        send ||
-        function () {
-          node.send.apply(node, arguments);
-        };
-      done =
-        done ||
-        function (err) {
-          if (err) node.error(err, msg);
-        };
 
       if (msg.topic !== undefined && msg.topic !== "") {
         topic = msg.topic;
@@ -910,25 +559,11 @@ module.exports = function (RED) {
         } else {
           payloadArgs = [msg.payload];
         }
-      } else if (
-        node.params &&
-        node.params !== "" &&
-        node.params !== "[]" &&
-        node.params !== "{}"
-      ) {
-        let parsedParams;
-        try {
-          parsedParams = JSON.parse(node.params);
-        } catch (e) {
-          done(new Error("redis-command: configured Params is not valid JSON: " + e.message));
-          return;
-        }
-        // A saved `null` Params retains its historical meaning of "no static argument";
-        // passed through as-is, ioredis would stringify it into a literal empty-string
-        // argument instead.
-        payloadArgs = parsedParams === null ? [] : [parsedParams];
+      } else if (paramsError) {
+        done(paramsError);
+        return;
       } else {
-        payloadArgs = [];
+        payloadArgs = staticArgs;
       }
 
       const callArgs = [];
@@ -937,12 +572,22 @@ module.exports = function (RED) {
       }
       callArgs.push(...payloadArgs);
 
+      if (selectWarning) {
+        selectWarning = false;
+        node.warn(
+          "SELECT changes the database for every node that uses this Redis config. " +
+            "Use the db option of the config node, or Block mode."
+        );
+      }
       try {
-        const res = await client.call(dispatchCommandName(node.command), ...callArgs);
+        const res = await client.call(command, ...callArgs);
+        if (closed) return; // no done(): it would still trigger a Complete node
+
         msg.payload = res;
         send(msg);
         done();
       } catch (err) {
+        if (closed) return;
         done(err);
       }
     });
@@ -973,7 +618,6 @@ module.exports = function (RED) {
     this.hasLibSource = !!(n.func && String(n.func).trim());
     this.sha1 = "";
     this.libname = "";
-    this.command = "eval";
     var node = this;
     this.block = n.block || false;
     let id = this.block ? n.id : n.server;
@@ -985,30 +629,65 @@ module.exports = function (RED) {
     // standalone/sentinel has a single target. Loads run in parallel.
     // All-or-nothing on purpose: a partial cluster load is reported (and
     // logged) as a failure rather than silently serving only some shards.
+    const closing = new AbortController();
+    const loadSignal = () =>
+      AbortSignal.any([AbortSignal.timeout(LUA_LOAD_TIMEOUT_MS), closing.signal]);
     const loadLibraryOn = async function () {
       const targets = typeof client.nodes === "function" ? client.nodes("master") : [client];
       if (targets.length === 0) {
         throw new Error("no Redis master available");
       }
-      const names = await Promise.all(targets.map((c) => c.function("load", "replace", node.func)));
-      return names[0];
+      // One call per master, started without await; each emits its result. Fail at the first
+      // rejection, succeed when every master loaded.
+      const results = new EventEmitter();
+      const loadOn = async (c, index) => {
+        try {
+          results.emit("result", {
+            index,
+            ok: true,
+            name: await c.function("load", "replace", node.func),
+          });
+        } catch (err) {
+          results.emit("result", { index, ok: false, err });
+        }
+      };
+      const names = [];
+      const iterator = on(results, "result", { signal: loadSignal() });
+      targets.forEach((c, index) => loadOn(c, index));
+      for await (const [r] of iterator) {
+        if (!r.ok) throw r.err;
+        names[r.index] = r.name;
+        if (Object.keys(names).length === targets.length) return names[0];
+      }
     };
 
     // Coalesces concurrent reloads (recovery path): N in-flight messages that
     // all hit "function not found" share one FUNCTION LOAD round instead of
     // issuing one per message.
-    let inflightLoad = null;
-    const reloadLibrary = async function () {
-      if (inflightLoad) {
-        return inflightLoad;
-      }
-      inflightLoad = loadLibraryOn();
+    let loading = false;
+    const loadEvents = new EventEmitter();
+    loadEvents.setMaxListeners(0);
+    const runSharedLoad = async function () {
+      let r;
       try {
-        return await inflightLoad;
-      } finally {
-        inflightLoad = null;
+        r = { ok: true, value: await loadLibraryOn() };
+      } catch (err) {
+        r = { ok: false, err };
       }
+      loading = false;
+      loadEvents.emit("loaded", r);
     };
+    const reloadLibrary = async function () {
+      if (!loading) {
+        loading = true;
+        runSharedLoad(); // not awaited; it always yields before it emits
+      }
+      const [r] = await once(loadEvents, "loaded", { signal: loadSignal() });
+      if (r.ok) return r.value;
+      throw r.err;
+    };
+    // Set first in the close handler: a closed node reports nothing and starts no recovery.
+    let closed = false;
 
     // On every "ready" (including reconnects) reload, since Redis is volatile
     // and a reconnected/replaced server may have lost the script/library.
@@ -1022,9 +701,12 @@ module.exports = function (RED) {
         return;
       }
       try {
-        node.libname = await loadLibraryOn();
+        const name = await loadLibraryOn();
+        if (closed) return;
+        node.libname = name;
         node.status({ fill: "green", shape: "dot", text: "library loaded" });
       } catch (err) {
+        if (closed) return;
         node.status({ fill: "red", shape: "dot", text: "library not loaded" });
         // Surface the FUNCTION LOAD failure (e.g. a Lua compile error or a
         // missing #!lua shebang) — the status text alone is not actionable.
@@ -1034,9 +716,12 @@ module.exports = function (RED) {
 
     const loadScript = async function () {
       try {
-        node.sha1 = await client.script("load", node.func);
+        const sha1 = await client.script("load", node.func);
+        if (closed) return;
+        node.sha1 = sha1;
         node.status({ fill: "green", shape: "dot", text: "script loaded" });
       } catch (err) {
+        if (closed) return;
         node.status({ fill: "red", shape: "dot", text: "script not loaded" });
         // Surface the SCRIPT LOAD failure (e.g. a Lua compile error) — the
         // status text alone is not actionable. Matches loadLibrary above.
@@ -1054,6 +739,8 @@ module.exports = function (RED) {
     }
 
     node.on("close", async function (done) {
+      closed = true;
+      closing.abort();
       removeListeners();
       node.status({});
       await disconnect(id);
@@ -1062,16 +749,9 @@ module.exports = function (RED) {
     });
 
     node.on("input", async function (msg, send, done) {
-      send =
-        send ||
-        function () {
-          node.send.apply(node, arguments);
-        };
-      done =
-        done ||
-        function (err) {
-          if (err) node.error(err, msg);
-        };
+      // An input that was already routed when close started: no command, no send and no done(),
+      // because done() would still trigger a Catch or Complete node.
+      if (closed) return;
 
       // Fail fast on configuration errors — no Redis round-trip, no status
       // writes here (connection status is owned by the listeners; the on-ready
@@ -1115,12 +795,13 @@ module.exports = function (RED) {
           // was FUNCTION FLUSH/DELETE'd out of band, reload once and retry,
           // mirroring the stored-script NOSCRIPT recovery.
           const fcallCmd = node.readonly ? "fcall_ro" : "fcall";
-          node.command = fcallCmd;
           try {
             res = await client[fcallCmd](argsWith(node.fname));
           } catch (err) {
-            if (redisErrorStartsWith(err, "ERR Function not found")) {
-              node.libname = await reloadLibrary();
+            if (!closed && redisErrorStartsWith(err, "ERR Function not found")) {
+              const name = await reloadLibrary();
+              if (closed) throw err;
+              node.libname = name;
               node.status({ fill: "green", shape: "dot", text: "library loaded" });
               res = await client[fcallCmd](argsWith(node.fname));
             } else {
@@ -1132,13 +813,11 @@ module.exports = function (RED) {
           // NOSCRIPT means the SHA1 is no longer cached — fall back to the
           // matching EVAL variant (EVAL_RO stays read-only) which re-caches it.
           const evalshaCmd = node.readonly ? "evalsha_ro" : "evalsha";
-          node.command = evalshaCmd;
           try {
             res = await client[evalshaCmd](argsWith(node.sha1));
           } catch (err) {
-            if (redisErrorStartsWith(err, "NOSCRIPT")) {
+            if (!closed && redisErrorStartsWith(err, "NOSCRIPT")) {
               const evalCmd = node.readonly ? "eval_ro" : "eval";
-              node.command = evalCmd;
               res = await client[evalCmd](argsWith(node.func));
             } else {
               throw err;
@@ -1147,18 +826,68 @@ module.exports = function (RED) {
         } else {
           // Ship the full body with EVAL/EVAL_RO so Redis caches it under its SHA1.
           const evalCmd = node.readonly ? "eval_ro" : "eval";
-          node.command = evalCmd;
           res = await client[evalCmd](argsWith(node.func));
         }
+        if (closed) return; // no done(): it would still trigger a Complete node
+
         msg.payload = res;
         send(msg);
         done();
       } catch (err) {
+        if (closed) return;
         done(err);
       }
     });
   }
   RED.nodes.registerType("redis-lua-script", RedisLua);
+
+  // Resolve the context store the way Node-RED does (runtime/lib/nodes/context/index.js),
+  // then classify its module. Only Node-RED's built-in `localfilesystem` is refused: it would
+  // write the client, and the passwords in its options, to disk.
+  const CONTEXT_DIR = "/n/context"; // string modules are required relative to Node-RED's context folder
+  function nodeRedContextModule(name) {
+    try {
+      const paths = [].concat(require.main ? require.main.paths : [], module.paths);
+      return require(
+        require.resolve("@node-red/runtime/lib/nodes/context/" + name, { paths: paths })
+      );
+    } catch (e) {
+      return undefined;
+    }
+  }
+  function storeKind(spec) {
+    const mod = spec && spec.module;
+    if (typeof mod === "string") {
+      const resolved = path.posix.resolve(CONTEXT_DIR, "./" + mod).replace(/\.js$/, "");
+      if (resolved === CONTEXT_DIR + "/memory") {
+        return "memory";
+      }
+      return resolved === CONTEXT_DIR + "/localfilesystem" ? "file" : "other";
+    }
+    if (mod && mod === nodeRedContextModule("memory")) {
+      return "memory";
+    }
+    return mod && mod === nodeRedContextModule("localfilesystem") ? "file" : "other";
+  }
+  // Returns { name, kind } for the store Node-RED uses for `qualifier` (or the default).
+  function resolveContextStore(qualifier) {
+    const cfg = (RED.settings && RED.settings.contextStorage) || {};
+    const keys = Object.keys(cfg).filter((k) => k !== "_");
+    // Node-RED ignores `_` and a string `default` is an alias, not a store.
+    const aliasDefault = typeof cfg.default === "string";
+    const names = keys.filter((k) => !(aliasDefault && k === "default"));
+    let def = { name: "_", kind: "memory" };
+    if (keys.length) {
+      const target =
+        cfg.default !== undefined ? (aliasDefault ? cfg.default : "default") : names[0];
+      if (target !== "_" && names.includes(target)) {
+        def = { name: target, kind: storeKind(cfg[target]) };
+      }
+    }
+    const hit = qualifier && names.includes(qualifier) ? qualifier : null;
+    const chosen = hit ? { name: hit, kind: storeKind(cfg[hit]) } : def;
+    return { name: chosen.name, kind: chosen.kind, names: names, cfg: cfg };
+  }
 
   function RedisInstance(n) {
     RED.nodes.createNode(this, n);
@@ -1168,10 +897,31 @@ module.exports = function (RED) {
     this.topic = n.topic;
     let id = n.id;
     var node = this;
+
+    const qualifier = RED.util.parseContextStore(String(n.topic || "")).store;
+    let store = resolveContextStore(qualifier);
+    if (!qualifier && store.kind === "file") {
+      // Fallback: the first built-in memory store, never a custom store.
+      const mem = store.names.find((k) => storeKind(store.cfg[k]) === "memory");
+      store = mem ? { name: mem, kind: "memory" } : store;
+    }
+    if (store.kind === "file") {
+      const message =
+        "redis-instance: the context store " +
+        (qualifier ? '"' + qualifier + '"' : "default") +
+        " uses localfilesystem; the Redis client and its credentials are not stored. " +
+        "Add a memory store to contextStorage" +
+        (qualifier ? " or remove the store qualifier from the topic" : "") +
+        ".";
+      node.status({ fill: "red", shape: "ring", text: "context store refused" });
+      node.error(message);
+      return;
+    }
+    const storeName = store.name;
     let client = getConn(this.server, id);
 
     try {
-      this.context()[node.location].set(node.topic, client);
+      this.context()[node.location].set(node.topic, client, storeName);
     } catch (e) {
       node.warn("redis-instance: failed to store client in context: " + e.message);
     }
@@ -1181,7 +931,10 @@ module.exports = function (RED) {
       removeListeners();
       node.status({});
       try {
-        this.context()[node.location].set(node.topic, null);
+        const ctx = this.context()[node.location];
+        if (ctx.get(node.topic, storeName) === client) {
+          ctx.set(node.topic, null, storeName);
+        }
       } catch (e) {}
       await disconnect(id);
       client = null;
@@ -1189,104 +942,4 @@ module.exports = function (RED) {
     });
   }
   RED.nodes.registerType("redis-instance", RedisInstance);
-
-  // Always throws or returns a usable, connected client — never `undefined` — so no
-  // caller ever attaches listeners or handlers to a missing client.
-  function getConn(config, id) {
-    if (connections[id]) {
-      usedConn[id]++;
-      return connections[id];
-    }
-
-    if (!config) {
-      throw new Error(
-        'Missing redis-config: no configuration node found for id "' +
-          id +
-          "\". Check that this node's Server field points to an existing Redis configuration node."
-      );
-    }
-
-    let options = config.options;
-
-    if (!options) {
-      let message =
-        'redis-config "' +
-        (config.name || config.id) +
-        '" has no usable connection options - missing or invalid Options ' +
-        "(are you upgrading from an old version?).";
-      config.error(message, null);
-      throw new Error(message);
-    }
-    try {
-      connections[id] = buildRedisClient(options, config.cluster);
-
-      connections[id].on("error", (e) => {
-        config.error(e, null);
-      });
-
-      if (usedConn[id] === undefined) {
-        usedConn[id] = 1;
-      }
-      return connections[id];
-    } catch (e) {
-      config.error(e.message, null);
-      throw e;
-    }
-  }
-
-  // Sends QUIT so in-flight replies drain before the socket closes.
-  // Skipped when the connection is not ready (bad host, reconnecting) to avoid
-  // queuing a command that can never be sent.
-  // Falls back to a forced disconnect after GRACEFUL_QUIT_TIMEOUT_MS in case
-  // QUIT itself stalls (e.g. server unresponsive).
-  async function gracefulQuit(client) {
-    if (client.status !== "ready") {
-      try {
-        client.disconnect();
-      } catch (e) {}
-      return;
-    }
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try {
-        client.disconnect();
-      } catch (e) {}
-    }, GRACEFUL_QUIT_TIMEOUT_MS);
-    try {
-      await client.quit();
-    } catch (e) {
-      if (!timedOut) {
-        try {
-          client.disconnect();
-        } catch (_) {}
-      }
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  // force=true skips QUIT and disconnects the socket immediately.
-  // Use for blocking connections (BLPOP/XREADGROUP BLOCK 0): QUIT would be
-  // queued behind the in-flight command and never sent, so the timeout would
-  // fire anyway — an immediate disconnect is both faster and correct because
-  // running=false is already set before this is called.
-  function disconnect(id, force) {
-    if (usedConn[id] !== undefined) {
-      usedConn[id]--;
-    }
-    if (connections[id] && usedConn[id] <= 0) {
-      var client = connections[id];
-      delete connections[id];
-      delete usedConn[id];
-      if (force) {
-        try {
-          client.disconnect();
-        } catch (e) {}
-        return Promise.resolve();
-      }
-      return gracefulQuit(client);
-    }
-    return Promise.resolve();
-  }
 };

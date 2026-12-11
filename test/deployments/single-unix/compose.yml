@@ -1,9 +1,14 @@
 services:
   redis:
-    image: ${REDIS_STANDALONE_IMAGE:-redis:latest}
+    image: redis:8.12.2
     command:
       - redis-server
       - /usr/local/etc/redis/redis.conf
     volumes:
       - ./redis.conf:/usr/local/etc/redis/redis.conf:ro
       - ${REDIS_UNIX_SOCKET_DIR:-/tmp}:/run/redis-socket
+    healthcheck:
+      test: ["CMD-SHELL", '[ "$$(redis-cli -s /run/redis-socket/redis.sock ping)" = PONG ]']
+      interval: 1s
+      timeout: 3s
+      retries: 60
