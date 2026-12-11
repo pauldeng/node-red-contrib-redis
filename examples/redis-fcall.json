@@ -3,8 +3,8 @@
     "id": "fcall-comment",
     "type": "comment",
     "z": "fcall-flow",
-    "name": "Redis Functions: FUNCTION LOAD + FCALL",
-    "info": "The redis lua node in Function mode loads the library source (FUNCTION LOAD REPLACE) on deploy, then calls the registered function `getval` with FCALL. Inject sends [key] as KEYS[1]; the debug node shows the returned value. Manage libraries (LIST/FLUSH/DELETE) with the redis-command node.",
+    "name": "Redis Functions: FUNCTION LOAD and FCALL",
+    "info": "On deploy, the redis lua node in Function mode loads the library source (FUNCTION LOAD REPLACE). Then it calls the registered function `getval` with FCALL. The inject node sends [key] as KEYS[1]. The debug node shows the returned value. To manage libraries (LIST, FLUSH, DELETE), use the redis-command node.",
     "x": 230,
     "y": 80,
     "wires": []

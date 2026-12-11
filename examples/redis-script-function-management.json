@@ -3,8 +3,8 @@
     "id": "mgmt-comment",
     "type": "comment",
     "z": "mgmt-flow",
-    "name": "Managing Redis Functions and the script cache",
-    "info": "FUNCTION and SCRIPT management/admin subcommands run through the redis-command node: pick FUNCTION or SCRIPT as the command and put the subcommand plus its arguments in msg.payload as a JSON array.\n\nTop row — Redis Functions: FUNCTION LOAD REPLACE registers a library, FUNCTION LIST shows registered libraries, FUNCTION STATS shows engine stats, FUNCTION DELETE removes the demo library. FUNCTION FLUSH (remove ALL libraries), DUMP and RESTORE follow the same payload pattern but are destructive or binary, so they are not wired here.\n\nBottom row — script cache: SCRIPT LOAD returns the script's SHA1; the function node feeds that SHA1 into SCRIPT EXISTS, which returns [1] while the script is cached. SCRIPT FLUSH empties the whole cache (after it, SCRIPT EXISTS returns [0]). SCRIPT DEBUG and KILL follow the same payload pattern.\n\nThe redis-lua-script node only executes scripts and functions — see its help text.",
+    "name": "Manage Redis Functions and the script cache",
+    "info": "The redis-command node runs the FUNCTION and SCRIPT management subcommands. Select FUNCTION or SCRIPT as the command. Put the subcommand and its arguments in msg.payload as a JSON array.\n\nIn the top row (Redis Functions), FUNCTION LOAD REPLACE registers a library. FUNCTION LIST shows the registered libraries. FUNCTION STATS shows the engine statistics. FUNCTION DELETE removes the demo library. FUNCTION FLUSH removes ALL libraries.\n\nFUNCTION FLUSH, DUMP, and RESTORE use the same payload pattern. They are destructive or binary, so the flow does not connect them.\n\nIn the bottom row (script cache), SCRIPT LOAD returns the SHA1 of the script. The function node sends that SHA1 to SCRIPT EXISTS. SCRIPT EXISTS returns [1] while the script is in the cache. SCRIPT FLUSH empties the whole cache. After it, SCRIPT EXISTS returns [0]. SCRIPT DEBUG and KILL use the same payload pattern.\n\nThe redis-lua-script node only runs scripts and functions. See its help text.",
     "x": 250,
     "y": 60,
     "wires": []

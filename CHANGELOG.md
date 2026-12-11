@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to this project are documented here. This project follows
+This file documents all notable changes to this project. This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
@@ -11,116 +11,143 @@ All notable changes to this project are documented here. This project follows
   on 3.0.x.
 - **`redis-instance` raw-client `call()` replies change shape for some uppercase command
   names.** With the default reply mapping (RESP3 with legacy mapping), ioredis 6.1 applies the
-  legacy reply transform to uppercase names of the stream-read, sorted-set pair, and `VSIM`
-  commands, for example `client.call("XREAD", ...)`, `call("XREADGROUP", ...)`,
+  legacy reply transform to some uppercase command names. This applies to stream-read,
+  sorted-set pair, and `VSIM` commands. Examples are `client.call("XREAD", ...)`, `call("XREADGROUP", ...)`,
   `call("ZRANGE", ..., "WITHSCORES")`, and `call("HRANDFIELD", ..., "WITHVALUES")`. These
-  replies now have the same shape as the lowercase methods (`client.xread()`). Remove flow
-  code that converts the old shape. `protocol: 2` and `replyMapping: "resp3"` do not change.
-  `HGETALL` does not change.
-- **The database that an uppercase `SELECT` chooses stays after a reconnect.** This applies to
+  replies now have the same shape as the replies of the lowercase methods (`client.xread()`).
+  - **Migration:** remove the flow code that converts the old shape.
+  - `protocol: 2` and `replyMapping: "resp3"` do not change. `HGETALL` does not change.
+- **The database that an uppercase `SELECT` selects stays after a reconnect.** This applies to
   `SELECT` through `redis-command` (shared connection or Block mode) and to
-  `client.call("SELECT", n)` on the `redis-instance` client. 3.x went back to the configured
-  `db` after a reconnect. Set the database with the `db` option of the config node, or use a
-  second config node.
+  `client.call("SELECT", n)` on the `redis-instance` client. Version 3.x went back to the
+  configured `db` after a reconnect. To set the database, use the `db` option of the config
+  node, or use a second config node.
 - **`redis-in` `xreadgroup` replays the pending list when the Topic id is not `>`.** For
-  example `stream:0` now sends each pending entry of the consumer once, 100 at a time, then
-  follows new entries with `>`. Before, the node sent the same pending entries again and
-  again without a pause. An entry that was deleted from the stream goes out with
-  `payload: null` and `deleted: true`. Add `XACK` after the processing (the stream example
-  shows it); an unacknowledged entry is replayed on the next deploy.
-- **`redis-in` `xreadgroup` reads with `COUNT 100`.** Competing consumers of one group now
+  example, `stream:0` now sends each pending entry of the consumer one time, 100 at a time.
+  Then it follows new entries with `>`. Before, the node sent the same pending entries again
+  and again without a pause.
+  - An entry that was deleted from the stream goes out with `payload: null` and
+    `deleted: true`.
+  - After you process an entry, send `XACK`. The stream example shows it.
+  - The node replays an unacknowledged entry on the next deploy.
+- **`redis-in` `xreadgroup` reads with `COUNT 100`.** Multiple consumers of one group now
   share a backlog in batches of 100. One consumer needs no change.
 - **`redis-instance` does not store its client in a `localfilesystem` context store.** The
-  client holds the merged Redis passwords, and Node-RED would write them to disk. The node
-  resolves the store as Node-RED does. With a file-backed default store, it uses the first
-  built-in memory store. With no memory store, it shows a red status and an error. A topic
-  qualifier (`#:(name)::key`) that resolves to a file-backed store is refused too. Custom stores
-  are used as resolved. Migration: add a memory store to `contextStorage` and read the client
-  with `flow.get("<key>", "<store>")`. Remove a disk qualifier from the topic. Delete a client
-  key that 3.x already wrote to a file store, because it stays on disk until you delete it.
-- **The `redis-config` Test connection route returns a fixed diagnostic.** The HTTP response
-  and the Node-RED log hold only `success`, `code`, a fixed `message`, `response` (`"PONG"`),
-  `roleVerified` (Sentinel), `durationMs`, and event names with times. The `options`, `error`,
-  and `log` fields are removed, so no password, URI, or server error text can leak. Only the
-  editor of this package reads the route.
+  client holds the merged Redis passwords, so Node-RED can write them to disk. The node
+  resolves the store as Node-RED does.
+  - If the default store is file-backed, the node uses the first built-in memory store.
+  - If there is no memory store, the node shows a red status and an error.
+  - The node also rejects a topic qualifier (`#:(name)::key`) that resolves to a file-backed
+    store.
+  - The node uses custom stores as resolved.
+  - **Migration:** Add a memory store to `contextStorage`. Then read the client with
+    `flow.get("<key>", "<store>")`. Remove a disk qualifier from the topic.
+  - Delete a client key that 3.x wrote to a file store. The key stays on disk until you delete
+    it.
+- **The Test connection route of `redis-config` returns a fixed diagnostic.** The HTTP response
+  and the Node-RED log hold only these fields:
+  - `success`, `code`, and a fixed `message`
+  - `response` (`"PONG"`) and `roleVerified` (Sentinel)
+  - `durationMs` and event names with times
+
+  This release removes the `options`, `error`, and `log` fields, so no password, URI, or server
+  error text can appear. Only the editor of this package reads the route.
 
 ### Added
 
-- `redis-in` with BLPOP, BRPOP, BZPOPMIN or BZPOPMAX can drain in batches. Set **Drain** to
-  _In batches_ and set a **Batch size** from 2 to 1000 (default 100). After the blocking
-  command returns an item, the node takes up to batch size minus 1 more from the same key with
-  one `LPOP`, `RPOP`, `ZPOPMIN` or `ZPOPMAX` call. It sends the first item at once, then one
-  message for each item. A full batch costs two round trips, not one for each item. The
-  default, _One item per call_, does not change. The user needs ACL permission for the
-  follow-up command. `LPOP` and `RPOP` with a count need Redis 6.2 or later (Valkey supports
-  them). Batch mode removes the items from Redis before the node sends them. If Node-RED
-  stops or crashes first, or the follow-up reply is lost, those items are lost. After a reconnect, ioredis can send an unanswered pop again, so a lost reply can lose its items without a warning.
+- `redis-in` with BLPOP, BRPOP, BZPOPMIN, or BZPOPMAX can drain in batches. Set **Drain** to
+  _In batches_. Then set a **Batch size** from 2 to 1000 (default 100). The default, _One item
+  per call_, does not change.
+  - After the blocking command returns one item, the node calls `LPOP`, `RPOP`, `ZPOPMIN`, or
+    `ZPOPMAX` one time on that key. It takes up to Batch size minus 1 more items.
+  - The node sends the first item at once. Then it sends one message for each item.
+  - A full batch costs two round trips, not one for each item.
+  - The user needs ACL permission for the follow-up command.
+  - `LPOP` and `RPOP` with a count need Redis 6.2 or later. Valkey supports them.
+  - Batch mode removes the items from Redis before the node sends them. The node loses those
+    items if Node-RED stops or crashes first, or if the follow-up reply is lost.
+  - After a reconnect, ioredis can send an unanswered pop again. A lost reply can then lose its
+    items without a warning.
 - Add `examples/redis-instance.json`. It stores the client in global context. A function node
   uses it.
 - The editor code is now in `resources/redis-editor.js`. `redis.html` loads it with a script
   tag. The package includes the new `resources` folder.
 - Password inputs in the `redis-config` editor now have `autocomplete="new-password"`.
 - The `redis-command` suggestion list includes the 14 commands that Redis 8.12 adds:
-  `BITRANGEINTARRAY`, `BZMOVE`, `SADDEX`, `SEXPIRE`, `SEXPIREAT`, `SEXPIRETIME`, `SPERSIST`,
-  `SPEXPIRE`, `SPEXPIREAT`, `SPEXPIRETIME`, `SPTTL`, `STTL`, `ZMOVE`, `ZMOVEMEMBER`.
+  - `BITRANGEINTARRAY`
+  - `BZMOVE`
+  - `SADDEX`
+  - `SEXPIRE`
+  - `SEXPIREAT`
+  - `SEXPIRETIME`
+  - `SPERSIST`
+  - `SPEXPIRE`
+  - `SPEXPIREAT`
+  - `SPEXPIRETIME`
+  - `SPTTL`
+  - `STTL`
+  - `ZMOVE`
+  - `ZMOVEMEMBER`
 - `redis-in` `subscribe` and `psubscribe` show a `subscribed` status after Redis accepts the
   subscription.
 - The help text lists `BZMOVE` as a blocking command. Use Block mode with it.
 - `BLESS` is not in the list because its `SET` and `CLEAR` subcommands are dangerous.
-- `redis-command` warns one time for each node and deploy when a node on the shared
-  connection sends `SELECT`, because the command changes the database for every node on that
-  Redis config. The command still runs. Block mode does not warn. The help text gives the
+- `redis-command` shows one warning for each node and deploy when a node on the shared
+  connection sends `SELECT`. The command changes the database for every node on that Redis
+  config. The command still runs. Block mode does not show the warning. The help text gives the
   alternatives.
 
 ### Changes
 
 - **Release assets.** The release workflow attaches the published `.tgz` and its `SHA256SUMS`
-  file to the GitHub release. CI checks the package contents and installs the tarball into a
-  clean Node-RED 5 with npm 11 and npm 12. Workflow actions are pinned to commit SHAs. The
-  maintainer updates the pins, the images and the dependencies by hand; no scheduled job runs.
+  file to the GitHub release. CI checks the package contents. It installs the tarball into a
+  clean Node-RED 5 with npm 11 and npm 12. The workflows pin actions to commit SHAs. The
+  maintainer updates the pins, the images, and the dependencies by hand. No scheduled job
+  runs.
 - **One set of status listeners for each connection.** Nodes that share a Redis connection no
-  longer add five listeners each, and the client keeps the default listener limit, so a real
+  longer add five listeners each. The client keeps the default listener limit, so a real
   listener leak shows a warning.
 - `ioredis` is now 6.1.1.
 - **Integer precision.** Integer replies up to 2^53-1 (9007199254740991) are now exact.
-  ioredis 6.0 returned 9007199254740992 for this value. Larger values still round: `INCRBY`
-  from 9007199254740992 by 1 returns 9007199254740992. Set `stringNumbers: true` in the
-  connection options to get exact strings.
+  ioredis 6.0 returned 9007199254740992 for this value. Larger values still round. For
+  example, `INCRBY` from 9007199254740992 by 1 returns 9007199254740992. To get exact strings,
+  set `stringNumbers: true` in the connection options.
 - Redis 8.12 adds an eighth element to each `SLOWLOG GET` entry. `redis-command` returns the
   server reply without a change.
 - `redis-command` parses its configured Params one time, when the node starts. A parse error
   still appears only when a message uses Params.
-- The test connection ends within 10 seconds in every topology. It caps `connectTimeout`,
-  `commandTimeout`, `sentinelCommandTimeout`, `disconnectTimeout`, and `slotsRefreshTimeout`,
-  and it does not retry.
+- The test connection ends within 10 seconds in every topology. It limits `connectTimeout`,
+  `commandTimeout`, `sentinelCommandTimeout`, `disconnectTimeout`, and `slotsRefreshTimeout`.
+  It does not try again.
 - A Sentinel test sends `ROLE` and fails when the role is not the requested role. The editor
   shows "connected, role not verified" when `ROLE` is not available.
-- With `enableOfflineQueue: false` and no `maintNotifications` value, the connection sets
-  `maintNotifications: "disabled"`. This keeps the 3.x behavior on ioredis 6.1. Set
-  `maintNotifications` yourself to use maintenance notifications.
+- If you set `enableOfflineQueue: false` and no `maintNotifications` value, the
+  connection sets `maintNotifications: "disabled"`. This keeps the 3.x behavior on ioredis 6.1.
+  To use maintenance notifications, set `maintNotifications` yourself.
 
 ### Fixed
 
-- `redis-in` sends no message and sets no status after the node closed, also when a reply
-  arrives late.
+- `redis-in` sends no message and sets no status after the node closed. This is also true when
+  a reply arrives late.
 - `redis-in` `xreadgroup` with an invalid or absent Topic reports the error before it opens a
-  connection. Before, an absent Topic threw a `TypeError` and an invalid one kept a connection.
-- `redis-in` blocking commands treat an absent Timeout as `0`. A negative or non-numeric
+  connection. Before, an absent Topic threw a `TypeError` and an invalid Topic kept a
+  connection.
+- `redis-in` blocking commands use `0` when Timeout is absent. A negative or non-numeric
   Timeout shows an `invalid timeout` status. Before, an absent Timeout made every command
-  fail and retry without end.
-- The retry backoff of `redis-in` uses a cancellable timer, and close stops it at once.
+  fail and try again without end.
+- The backoff between tries of `redis-in` uses a cancellable timer. Close stops it at once.
 - `redis-in` `xreadgroup` works with `replyMapping: "resp3"` in the connection options.
   Before, the node did not read the object reply and sent no messages.
 - `redis-lua-script` starts no recovery and reports no status or error after it closes. An
-  input that arrives during close fails with "redis-lua-script node is closed". A
-  `FUNCTION LOAD` or `SCRIPT LOAD` that finishes after close is ignored.
+  input that arrives during close fails with "redis-lua-script node is closed". The node
+  ignores a `FUNCTION LOAD` or `SCRIPT LOAD` that finishes after close.
 - `redis-out` `xadd` flattens a large object payload in linear time.
 - `redis-instance` clears its context key on close only when the key holds its own client. A
   partial redeploy does not remove the client of another instance.
-- Close stays bounded (2 seconds) when `QUIT` stalls on a half-open connection, also with a
-  large `disconnectTimeout`.
-- An invalid JSON options value or an invalid environment variable name does not show part of
-  the value in an error message.
+- Close stays bounded (2 seconds) when `QUIT` does not reply on a half-open connection. This is also
+  true with a large `disconnectTimeout`.
+- An error message for invalid JSON options or an invalid environment-variable name does not
+  show part of the value.
 
 ## [3.0.0] - 2026-08-09
 

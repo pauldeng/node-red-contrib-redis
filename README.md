@@ -4,13 +4,12 @@
 [![Node-RED](https://img.shields.io/badge/Node--RED-5.x-red)](https://nodered.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Redis nodes for Node-RED built on ioredis: standalone connections, Redis Cluster,
-Sentinel, AWS MemoryDB/ElastiCache-style cluster endpoints, blocking inputs, pub/sub,
-streams, command coverage, Lua scripts, and Redis client injection into context.
+This package gives Redis nodes for Node-RED. The nodes use ioredis and support standalone connections,
+Redis Cluster, Sentinel, and AWS MemoryDB or ElastiCache cluster endpoints. They also
+support inputs that use a blocking command, pub/sub, streams, Lua scripts, and Redis client injection into
+context.
 
-Use this package when a flow needs Redis as an event source, queue, cache, stream,
-coordination point, or custom command target without dropping into a Function node for
-every call.
+Use this package for Redis event sources, queues, caches, streams, or commands. You do not need a Function node for each call.
 
 | Cloud-style config                                                                                                                                                                           | Stream consumer groups                                                                                                                                         | Lua scripts &amp; functions                                                                                                                                                                                                            |
 | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -18,10 +17,11 @@ every call.
 
 ## Install
 
-In the Node-RED editor, open **Menu > Manage palette > Install**, search for
-`@pauldeng/node-red-contrib-redis`, and install it.
+In the Node-RED editor, open **Menu > Manage palette > Install**. Search for
+`@pauldeng/node-red-contrib-redis`. Then install it.
 
-From the command line, install it in your Node-RED user directory and restart Node-RED:
+To install from the command line, run these commands in your Node-RED user directory. Then
+restart Node-RED.
 
 ```bash
 cd ~/.node-red
@@ -30,69 +30,77 @@ npm install @pauldeng/node-red-contrib-redis
 
 ## Compatibility
 
-| Package               | Supported                                                                                   |
-| --------------------- | ------------------------------------------------------------------------------------------- |
-| Node.js               | >= 22.9                                                                                     |
-| Node-RED              | >= 5.0.0                                                                                    |
-| Redis client          | ioredis 6.x (RESP3, legacy reply mapping)                                                   |
-| Redis / Valkey server | Redis and Valkey, each tested at their current `latest` release — no pinned minimum version |
-| Deployments tested    | Standalone, ACL auth, Cluster, Sentinel, Unix socket, AWS MemoryDB opt-in                   |
+| Package               | Supported                                                                                  |
+| --------------------- | ------------------------------------------------------------------------------------------ |
+| Node.js               | >= 24                                                                                      |
+| Node-RED              | >= 5.0.0                                                                                   |
+| Redis client          | ioredis 6.x (RESP3, legacy reply mapping)                                                  |
+| Redis / Valkey server | Redis and Valkey, each tested at their current `latest` release, no pinned minimum version |
+| Deployments tested    | Standalone, ACL auth, Cluster, Sentinel, Unix socket, AWS MemoryDB opt-in                  |
 
-## Upgrading From 1.4.0
+## Upgrade
 
-Version 2.0.0 raises the runtime floor to Node-RED 5 and Node.js 22.9, fixes
-previously silent error paths, and changes some edge-case argument handling. Read
-[CHANGELOG.md](CHANGELOG.md) before upgrading production flows.
+Version 4.0.0 needs Node.js 24 or later. It also changes some behavior of `redis-in`,
+`redis-instance`, and the Test connection route. Before you upgrade a production flow, read the **Breaking changes** section of
+[CHANGELOG.md](CHANGELOG.md). Node.js 22 users stay on
+the 3.0.x line.
 
 ## Quickstart
 
-1. Add a **redis-config** node and choose the connection shape:
-   **Single**, **Cluster**, **Sentinel**, or **ConnString** from an environment variable.
-2. Use **Test connection** before deploying. JSON-mode passwords are stored in
-   Node-RED encrypted credentials; environment-variable mode keeps secrets in the
-   environment.
+1. Add a **redis-config** node. Select the connection shape: **Single**, **Cluster**,
+   **Sentinel**, or **ConnString** from an environment variable.
+2. Before you deploy, click **Test connection**. In JSON mode, Node-RED stores the password in
+   encrypted credentials. In environment-variable mode, the secrets stay in the environment.
 3. Add one of the runtime nodes:
-   **redis in** for subscriptions, blocking queues, and `XREADGROUP`;
-   **redis out** for writes such as `RPUSH`, `PUBLISH`, `XADD`, and `ZADD`;
-   **redis cmd** for broad Redis and module command coverage;
-   **redis lua** for atomic Lua scripts; or
-   **redis instance** to place an ioredis client in flow/global context.
-4. Import an example flow from [`examples/`](examples/) rather than starting from a blank
-   canvas.
+   - **redis in** for subscriptions, queues that use a blocking command, and `XREADGROUP`.
+   - **redis out** for writes such as `RPUSH`, `PUBLISH`, `XADD`, and `ZADD`.
+   - **redis cmd** for a wide range of Redis and module commands.
+   - **redis lua** for atomic Lua scripts.
+   - **redis instance** to put an ioredis client in flow or global context.
+4. Import an example flow from the
+   [examples folder](https://github.com/pauldeng/node-red-contrib-redis/tree/main/examples).
+   Do not start from an empty canvas.
 
-Useful examples:
+Example flows:
 
-- [`redis-set-and-get.json`](examples/redis-set-and-get.json) - basic set/get commands.
-- [`redis-list-queue.json`](examples/redis-list-queue.json) - list producer and blocking
-  consumer.
-- [`redis-priority-queue.json`](examples/redis-priority-queue.json) - sorted-set priority
-  queue.
-- [`redis-pub-sub.json`](examples/redis-pub-sub.json) and
-  [`redis-psubscribe.json`](examples/redis-psubscribe.json) - channels and pattern
-  subscriptions.
-- [`redis-streams.json`](examples/redis-streams.json) - `XADD` with an `XREADGROUP`
-  consumer.
-- [`redis-lua-script.json`](examples/redis-lua-script.json) - Lua scripting patterns.
-- [`redis-fcall.json`](examples/redis-fcall.json) - Redis Functions (`FCALL`) pattern.
-- [`redis-script-function-management.json`](examples/redis-script-function-management.json) -
-  `FUNCTION`/`SCRIPT` management (LOAD, LIST, STATS, DELETE, EXISTS, FLUSH) via `redis-command`.
+- [`redis-set-and-get.json`](https://github.com/pauldeng/node-red-contrib-redis/blob/main/examples/redis-set-and-get.json):
+  basic set and get commands.
+- [`redis-list-queue.json`](https://github.com/pauldeng/node-red-contrib-redis/blob/main/examples/redis-list-queue.json):
+  list producer and a consumer that uses a blocking command.
+- [`redis-priority-queue.json`](https://github.com/pauldeng/node-red-contrib-redis/blob/main/examples/redis-priority-queue.json):
+  sorted-set priority queue.
+- [`redis-pub-sub.json`](https://github.com/pauldeng/node-red-contrib-redis/blob/main/examples/redis-pub-sub.json)
+  and
+  [`redis-psubscribe.json`](https://github.com/pauldeng/node-red-contrib-redis/blob/main/examples/redis-psubscribe.json):
+  channels and pattern subscriptions.
+- [`redis-streams.json`](https://github.com/pauldeng/node-red-contrib-redis/blob/main/examples/redis-streams.json):
+  `XADD` with an `XREADGROUP` consumer.
+- [`redis-lua-script.json`](https://github.com/pauldeng/node-red-contrib-redis/blob/main/examples/redis-lua-script.json):
+  Lua script patterns.
+- [`redis-fcall.json`](https://github.com/pauldeng/node-red-contrib-redis/blob/main/examples/redis-fcall.json):
+  Redis Functions (`FCALL`) pattern.
+- [`redis-script-function-management.json`](https://github.com/pauldeng/node-red-contrib-redis/blob/main/examples/redis-script-function-management.json):
+  `FUNCTION` and `SCRIPT` management (LOAD, LIST, STATS, DELETE, EXISTS, FLUSH) with
+  `redis-command`.
+- [`redis-instance.json`](https://github.com/pauldeng/node-red-contrib-redis/blob/main/examples/redis-instance.json):
+  a client in global context that a Function node uses.
 
 ## Nodes
 
-| Node               | Use it for                       | Highlights                                                                                                                                                                                                                                                        |
-| ------------------ | -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `redis-config`     | Shared connection configuration  | Single Redis (TCP or Unix socket), Cluster, Sentinel, AWS MemoryDB/ElastiCache-style endpoints, env JSON, encrypted credential storage, and Test connection.                                                                                                      |
-| `redis-in`         | Redis as an input source         | `BLPOP`, `BRPOP`, `BZPOPMIN`, `BZPOPMAX`, `SUBSCRIBE`, `PSUBSCRIBE`, and `XREADGROUP` (Topic is `<stream-key>:<id>`, split at the _last_ colon, so the stream key may itself contain colons); blocking consumers retry with capped backoff until the node closes. |
-| `redis-out`        | Focused writes                   | List pushes, publish, `XADD`, and `ZADD`; writes are awaited and failures go through Node-RED error handling.                                                                                                                                                     |
-| `redis-command`    | General Redis commands           | Runs configured commands through ioredis, supports JSON params, message overrides, and a dedicated connection option for blocking work. Home for `FUNCTION`/`SCRIPT` management subcommands.                                                                      |
-| `redis-lua-script` | Atomic server-side logic         | Script mode (`EVAL`/`EVAL_RO`, stored `SCRIPT LOAD`+`EVALSHA`/`EVALSHA_RO`, `NOSCRIPT` recovery) and Function mode (`FUNCTION LOAD REPLACE` + `FCALL`/`FCALL_RO`); Lua editor, library metadata, dedicated-connection option.                                     |
-| `redis-instance`   | Advanced Function-node workflows | Stores a live ioredis client in flow or global context under a configured key.                                                                                                                                                                                    |
+| Node               | Use                              | Highlights                                                                                                                                                                                                                                                                                                |
+| ------------------ | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `redis-config`     | Shared connection configuration  | Single Redis (TCP or Unix socket), Cluster, Sentinel, AWS MemoryDB/ElastiCache endpoints, JSON from the environment, encrypted credential storage, and Test connection.                                                                                                                                   |
+| `redis-in`         | Redis as an input source         | `BLPOP`, `BRPOP`, `BZPOPMIN`, `BZPOPMAX`, `SUBSCRIBE`, `PSUBSCRIBE`, and `XREADGROUP`. For `XREADGROUP`, Topic is `<stream-key>:<id>`, split at the _last_ colon, so the stream key can contain colons. A consumer that uses a blocking command tries again with a limited backoff until the node closes. |
+| `redis-out`        | Focused writes                   | List pushes, publish, `XADD`, and `ZADD`. The node waits for each write and sends a failure to the Node-RED error path.                                                                                                                                                                                   |
+| `redis-command`    | General Redis commands           | Runs the configured command through ioredis. Accepts JSON params and message overrides. Has a dedicated-connection option for blocking commands. Runs the `FUNCTION` and `SCRIPT` management subcommands.                                                                                                 |
+| `redis-lua-script` | Atomic server-side logic         | Script mode (`EVAL`/`EVAL_RO`, stored `SCRIPT LOAD` + `EVALSHA`/`EVALSHA_RO`, `NOSCRIPT` recovery) and Function mode (`FUNCTION LOAD REPLACE` + `FCALL`/`FCALL_RO`). Has a Lua editor, library metadata, and a dedicated-connection option.                                                               |
+| `redis-instance`   | Advanced Function-node workflows | Stores a live ioredis client in flow or global context under a configured key.                                                                                                                                                                                                                            |
 
 ## Configuration Notes
 
 ### Standalone
 
-Use the Connection tab for the common case, or JSON like:
+Use the Connection tab for the usual case. You can also use JSON:
 
 ```json
 {
@@ -102,14 +110,15 @@ Use the Connection tab for the common case, or JSON like:
 }
 ```
 
-Add `username`, `password`, and `tls: {}` when your Redis server requires ACL auth or TLS.
-In JSON mode, saved passwords are moved into Node-RED credentials instead of remaining in
-the exported flow.
+If your Redis server needs ACL auth or TLS, add `username`, `password`, and `tls: {}`. In JSON
+mode, Node-RED moves a saved password into its credentials. The password does not stay in the
+exported flow.
 
 ### Redis Cluster
 
-Cluster mode accepts a startup-node array. Username and password values on startup nodes
-are also applied to ioredis `redisOptions`, so discovered cluster nodes authenticate too.
+Cluster mode accepts an array of startup nodes. The node also applies the username and
+password of the startup nodes to the ioredis `redisOptions`. Because of this, the cluster nodes
+that ioredis discovers also authenticate.
 
 ```json
 [
@@ -122,9 +131,9 @@ are also applied to ioredis `redisOptions`, so discovered cluster nodes authenti
 ]
 ```
 
-For AWS MemoryDB or ElastiCache cluster configuration endpoints, use the provider in the
-Connection tab or include `dnsLookupStrategy: "identity"` in JSON. That enables identity
-DNS lookup and TLS for the cluster connection.
+For an AWS MemoryDB or ElastiCache cluster configuration endpoint, use the provider in the
+Connection tab. You can also add `dnsLookupStrategy: "identity"` in JSON. This setting sets identity
+DNS lookup and TLS to on for the cluster connection.
 
 ```json
 [
@@ -140,7 +149,7 @@ DNS lookup and TLS for the cluster connection.
 
 ### Sentinel
 
-Sentinel mode uses a master name plus Sentinel endpoints:
+Sentinel mode uses a master name and the Sentinel endpoints:
 
 ```json
 {
@@ -156,66 +165,70 @@ Sentinel mode uses a master name plus Sentinel endpoints:
 }
 ```
 
-If the Sentinel nodes themselves require auth or TLS, use `sentinelUsername`,
-`sentinelPassword`, and `sentinelTLS`.
+If the Sentinel nodes need auth or TLS, use `sentinelUsername`, `sentinelPassword`, and
+`sentinelTLS`.
 
 ### Environment Variables
 
-Choose **ConnString > Environment variable** and enter the variable name. The value can be
-an ioredis connection string, standalone JSON object, cluster startup-node array, or
-Sentinel JSON object.
+Select **ConnString > Environment variable**. Then enter the variable name. The value can be one
+of these types:
+
+- an ioredis connection string
+- a standalone JSON object
+- an array of cluster startup nodes
+- a Sentinel JSON object
 
 ```bash
 export NODE_RED_REDIS_OPTIONS='{"host":"127.0.0.1","port":6379}'
 ```
 
-Environment-variable mode is useful for deployments because secrets stay outside
-`flows.json` and outside exported flow snippets.
+Environment-variable mode is good for deployments. The secrets stay out of `flows.json` and out
+of exported flow snippets.
 
-Prefer JSON object options or encrypted credentials for passwords. Passwords in Redis
-connection URLs are redacted from connection-test diagnostics, but object-form passwords
-are easier to audit and migrate.
+For passwords, use JSON object options or encrypted credentials. Do not put a password in a
+Redis connection URL. A password in object form is easier to inspect and to move. The Test
+connection result does not show a password.
 
 ## Message Patterns
 
-`redis-in` emits Redis data as Node-RED messages. Pub/sub messages use `msg.topic` and
-`msg.payload`; pattern subscriptions also include `msg.pattern`; stream consumer groups
-include `msg.stream`, `msg.messageId`, and `msg.payload`.
+`redis-in` sends Redis data as Node-RED messages. A pub/sub message has `msg.topic` and
+`msg.payload`. A pattern subscription also has `msg.pattern`. A stream consumer group message has
+`msg.stream`, `msg.messageId`, and `msg.payload`.
 
-`redis-out` and `redis-command` let incoming messages override configured keys and
-arguments. Use Catch nodes around write-heavy flows; Redis command failures are surfaced
-through Node-RED's normal error path instead of being swallowed.
+In `redis-out` and `redis-command`, an input message can override the configured keys and
+arguments. For flows that write much data, add a Catch node. A Redis command failure goes
+through the normal Node-RED error path. The node does not discard it.
 
-For advanced commands or Redis modules, prefer `redis-command` before writing a Function
-node. `redis-lua-script` _executes_ Lua scripts and Redis Functions, while `FUNCTION *` and
-`SCRIPT *` _management_ subcommands run through `redis-command`. For custom client code that
-really needs ioredis directly, use `redis-instance`.
+Before you write a Function node for an advanced command or a Redis module, use
+`redis-command`. `redis-lua-script` _runs_ Lua scripts and Redis Functions. The `FUNCTION *` and `SCRIPT *`
+_management_ subcommands run through `redis-command`. If your code needs ioredis directly, use
+`redis-instance`.
 
-## Development And Tests
+## Development and Tests
 
-Install dependencies:
+To install the dependencies, run:
 
 ```bash
 npm install
 ```
 
-Run the browser editor suite:
+To run the browser editor tests, run:
 
 ```bash
 npm run test:playwright
 ```
 
-Run the full Docker-managed deployment matrix:
+To run the full test suite, run this command. It starts each deployment in Docker:
 
 ```bash
 npm test
 ```
 
-The test matrix covers standalone no-auth/auth Redis, Redis Cluster, Redis Sentinel, and
-optional AWS MemoryDB when `MEMORYDB_ENABLED=1` plus endpoint credentials are present in
-the environment. See [`docs/TESTING.md`](docs/TESTING.md) for the Docker boundary and
-[`docs/NODE_GUIDE.md`](docs/NODE_GUIDE.md) plus
-[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for implementation details.
+The tests cover standalone Redis with and without auth, Redis Cluster, and Redis Sentinel. They
+also cover AWS MemoryDB if `MEMORYDB_ENABLED=1` and the endpoint credentials are in the
+environment. For the Docker boundary, see [`docs/TESTING.md`](docs/TESTING.md). For the
+implementation, see [`docs/NODE_GUIDE.md`](docs/NODE_GUIDE.md) and
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ## License
 

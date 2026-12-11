@@ -3,7 +3,7 @@
     "id": "cc10bc9deadcb001",
     "type": "comment",
     "z": "cc00de2a9d051600",
-    "name": "Setup runs automatically on deploy (once: true). It creates consumer group 'workers' on stream 'app:tasks:queue' — a namespaced key, demonstrating that the stream key may contain colons. You can also trigger it manually with the '1. Setup' button.",
+    "name": "Setup runs one time, automatically, on deploy (once: true). It creates the consumer group 'workers' on the stream 'app:tasks:queue'. This key has colons, to show that a stream key can contain colons. To run the setup again, click the '1. Setup' button.",
     "info": "",
     "x": 160,
     "y": 160,

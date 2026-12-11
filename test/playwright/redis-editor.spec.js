@@ -651,6 +651,45 @@ test.describe("Node-RED Redis editor", () => {
     await page.locator("#node-dialog-cancel").click();
   });
 
+  test("help sidebar renders the Markdown help of each node type", async ({ page }) => {
+    nodeRed = await startNodeRed(noauthOptions());
+    await openEditor(page, nodeRed.url);
+    for (const type of [
+      "redis-config",
+      "redis-in",
+      "redis-out",
+      "redis-command",
+      "redis-lua-script",
+      "redis-instance",
+    ]) {
+      await page.evaluate((nodeType) => RED.sidebar.help.show(nodeType), type);
+      const help = page.locator(".red-ui-help > .red-ui-help");
+      await expect(help.locator("h3", { hasText: "Details" }).first()).toBeVisible();
+      await expect(help.locator("h3", { hasText: "References" }).first()).toBeVisible();
+      const text = await help.innerText();
+      expect(text, type).not.toMatch(/^\s*#{2,}\s/m);
+      expect(text, type).not.toContain("**");
+      expect(text, type).not.toContain("```");
+      // Node-RED turns each ": name (type) : text" line into a dt/dd pair, only if the line
+      // starts in column 0 and its text has no colon. Anything else shows as raw text.
+      const expected = await page.evaluate((nodeType) => {
+        const source = document.querySelector(`script[data-help-name="${nodeType}"]`).innerHTML;
+        return source.split("\n").filter((line) => /^\s*: /.test(line)).length;
+      }, type);
+      expect(expected, type).toBeGreaterThan(0);
+      await expect(help.locator("dl.message-properties dt"), type).toHaveCount(expected);
+      await expect(help.locator("dl.message-properties dd"), type).toHaveCount(expected);
+      const emptyOrRaw = await help.evaluate((root) => ({
+        empty: [...root.querySelectorAll("dl.message-properties dd")].filter(
+          (dd) => !dd.textContent.trim()
+        ).length,
+        raw: [...root.querySelectorAll("p, li, dd")].filter((el) => /^\s*: /.test(el.textContent))
+          .length,
+      }));
+      expect(emptyOrRaw, type).toEqual({ empty: 0, raw: 0 });
+    }
+  });
+
   test("redis-instance example stores the client in global context", async ({ page }) => {
     nodeRed = await startNodeRed(noauthOptions());
     await openEditor(page, nodeRed.url);

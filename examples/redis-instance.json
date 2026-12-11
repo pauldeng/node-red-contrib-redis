@@ -4,7 +4,7 @@
     "type": "tab",
     "label": "Redis instance",
     "disabled": false,
-    "info": "The redis-instance node stores the ioredis client in global context. The function node reads it with global.get(\"redisExample\"). If the default context store is file-backed, the node stores the client in a memory store. Then the function must call global.get(\"redisExample\", \"<memory store name>\"). The code below uses the default store. Click the inject button to run SET and GET. The Debug sidebar shows the value."
+    "info": "The redis-instance node stores the ioredis client in global context. The function node reads it with global.get(\"redisExample\").\n\nIf the default context store is file-backed, the node stores the client in a memory store. In this case, the function must call global.get(\"redisExample\", \"<memory store name>\"). The code below uses the default store. To run SET and GET, click the inject button. The Debug sidebar shows the value."
   },
   {
     "id": "redis_instance_config",
