@@ -1371,6 +1371,27 @@
         value: 0,
         validate: RED.validators.number(),
       },
+      drain: {
+        value: "single",
+      },
+      batchsize: {
+        value: 100,
+        validate: function (v) {
+          var cmd = $("#node-input-command").val() || this.command;
+          var drain = $("#node-input-drain").val() || this.drain;
+          if (!/^(blpop|brpop|bzpopmin|bzpopmax)$/.test(cmd) || drain !== "batch") {
+            return true;
+          }
+          if (v === undefined || v === null || v === "") {
+            return true; // empty means 100, as at runtime
+          }
+          if (typeof v !== "number" && !(typeof v === "string" && /^\d+$/.test(v))) {
+            return false;
+          }
+          var n = Number(v);
+          return Number.isInteger(n) && n >= 2 && n <= 1000;
+        },
+      },
       groupname: {
         value: "",
         validate: function (v) {
@@ -1397,9 +1418,15 @@
         $("#node-input-groupname-row").toggle(isXreadgroup);
         $("#node-input-consumername-row").toggle(isXreadgroup);
         $("#node-input-timeout-row").toggle(!hasPubSub && !isXreadgroup);
+        var isBlockingPop = !hasPubSub && !isXreadgroup;
+        $("#node-input-drain-row").toggle(isBlockingPop);
+        $("#node-input-batchsize-row").toggle(
+          isBlockingPop && $("#node-input-drain").val() === "batch"
+        );
       }
       toggleFields();
       $("#node-input-command").on("change", toggleFields);
+      $("#node-input-drain").on("change", toggleFields);
     },
   });
 </script>
@@ -1440,6 +1467,17 @@
   <div class="form-row" id="node-input-timeout-row">
       <label for="node-input-timeout"><i class="fa fa-clock-o"></i> Timeout</label>
       <input type="number" id="node-input-timeout" placeholder="0" min="0">
+  </div>
+  <div class="form-row" id="node-input-drain-row">
+      <label for="node-input-drain"><i class="fa fa-list"></i> Drain</label>
+      <select id="node-input-drain">
+          <option value="single">One item per call</option>
+          <option value="batch">In batches</option>
+      </select>
+  </div>
+  <div class="form-row" id="node-input-batchsize-row">
+      <label for="node-input-batchsize"><i class="fa fa-th-list"></i> Batch size</label>
+      <input type="number" id="node-input-batchsize" placeholder="100" min="2" max="1000" step="1">
   </div>
   <div class="form-row">
       <label for="node-input-obj">&nbsp;</label>
@@ -1496,6 +1534,24 @@
           field means <code>0</code>. A fraction such as <code>0.5</code> is valid. A negative
           or non-numeric value shows an <em>invalid timeout</em> status and the node does not
           start. Ignored for pub/sub and stream commands.</dd>
+      <dt>Drain <span class="property-type">BLPOP / BRPOP / BZPOPMIN / BZPOPMAX only</span></dt>
+      <dd><em>One item per call</em> (default) uses one blocking command for each item.
+          <em>In batches</em> sends the item that the blocking command returned at
+          once. Then it takes up to <strong>Batch size</strong> minus 1 more items from the same
+          key with one non-blocking command (<code>LPOP</code>, <code>RPOP</code>,
+          <code>ZPOPMIN</code> or <code>ZPOPMAX</code> with a count), and sends one message for
+          each item in pop order. A full batch costs two round trips, against one for each item
+          in the default mode. A lone item costs one extra call. The user needs ACL permission
+          for the follow-up command. <code>LPOP</code> and <code>RPOP</code> with a count need
+          Redis 6.2 or later (Valkey supports them). The batch removes the items from Redis
+          before the node sends them. If Node-RED stops or crashes first, or the reply of the
+          follow-up command is lost, those items are lost. After a reconnect, ioredis can send an unanswered pop again, so a lost reply
+          can lose its items without a warning. The default mode risks at most one
+          item. The batch applies to the key that returned the item.</dd>
+      <dt>Batch size <span class="property-type">2 to 1000 · batch drain only</span></dt>
+      <dd>The most items to take for each batch, including the item that the blocking command
+          returned. A value that is not a whole number from 2 to 1000 shows an
+          <em>invalid batch size</em> status and the node does not start.</dd>
       <dt>Parse payload from JSON Object</dt>
       <dd>When enabled the node calls <code>JSON.parse()</code> on the received string.
           If parsing fails the raw string is forwarded unchanged.</dd>

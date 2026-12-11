@@ -6,9 +6,11 @@
 // helpers/cluster-prone.js; everything is observed through the admin API, /comms and direct
 // cluster clients.
 const { describe, it, before, after } = require("node:test");
+const { EventEmitter, on } = require("node:events");
 const assert = require("node:assert/strict");
 const Redis = require("ioredis");
 const { authCases, crossSlotCases, routingClasses } = require("./helpers/cluster-prone");
+const { debug, flow } = require("./helpers/flows");
 const { startNodeRed } = require("./helpers/node-red");
 const {
   caseFlow,
@@ -278,6 +280,100 @@ assert.equal(msg.payload[msg.payload.indexOf("results") + 1].length, 5);`,
       listKey,
       push: () => cluster.rpush(listKey, "queued"),
     });
+  });
+
+  it("redis-in batch drain sends the follow-up pop to the key's slot", T, async () => {
+    // keyPrefix cannot be set here: a cluster redis-config takes only startup nodes.
+    const rows = [
+      ["blpop", (k, i) => cluster.rpush(k, String(i)), (n) => ({ payload: String(n) })],
+      [
+        "bzpopmin",
+        (k, i) => cluster.zadd(k, i, String(i)),
+        (n) => ({ payload: { member: String(n), score: n } }),
+      ],
+    ];
+    // MONITOR on every primary: the counted pop must reach the primary that owns the key
+    const seen = [];
+    const bus = new EventEmitter();
+    const monitors = [];
+    for (const master of cluster.nodes("master")) {
+      const monitor = await master.duplicate().monitor();
+      monitors.push(monitor);
+      monitor.on("monitor", (time, args) => {
+        seen.push(args.map(String));
+        bus.emit("record");
+      });
+    }
+    const nodes = [];
+    for (const [command, add, shape] of rows) {
+      const key = `${P}{drain}:${command}`;
+      await cluster.del(key);
+      for (let i = 0; i < 5; i++) {
+        await add(key, i);
+      }
+      const want = Array.from({ length: 5 }, (_, n) => ({ topic: key, ...shape(n) }));
+      nodes.push(
+        {
+          id: `d-${command}`,
+          type: "redis-in",
+          server: "config1",
+          command,
+          topic: key,
+          obj: false,
+          timeout: 0,
+          drain: "batch",
+          batchsize: 3,
+          groupname: "",
+          consumername: "",
+          wires: [[`chk-${command}`]],
+        },
+        {
+          id: `chk-${command}`,
+          type: "function",
+          outputs: 1,
+          libs: [],
+          func: `const want = ${JSON.stringify(want)};
+const n = context.get("n") || 0;
+const got = { topic: msg.topic, payload: msg.payload };
+if (JSON.stringify(got) !== JSON.stringify(want[n])) {
+  return { payload: { ok: false, detail: "#" + n + " got " + JSON.stringify(got) } };
+}
+context.set("n", n + 1);
+return n === 4 ? { payload: { ok: true } } : null;`,
+          wires: [[`out-${command}`]],
+        },
+        debug(`out-${command}`)
+      );
+    }
+    try {
+      await nr.deploy([config(), ...flow(nodes)]);
+      for (const [command] of rows) {
+        const hit = await nr.waitFor("debug", (d) => d.id === `out-${command}`);
+        assert.deepEqual(hit.data.msg.payload, { ok: true }, command);
+      }
+      // 5 items, batch 3: two counted follow-ups with count 2 (it takes 2, then the last 1)
+      const live = on(bus, "record", { signal: AbortSignal.timeout(15_000) });
+      try {
+        const followUps = (name, key) =>
+          seen.filter((args) => args[0] === name && args[1] === key && args[2] === "2");
+        for (const [name, command] of [
+          ["lpop", "blpop"],
+          ["zpopmin", "bzpopmin"],
+        ]) {
+          const key = `${P}{drain}:${command}`;
+          while (followUps(name, key).length < 2) {
+            await live.next();
+          }
+          assert.equal(followUps(name, key).length, 2, `${command}: counted ${name} calls`);
+        }
+      } finally {
+        await live.return();
+      }
+    } finally {
+      for (const monitor of monitors) {
+        monitor.disconnect();
+      }
+    }
   });
 
   it(

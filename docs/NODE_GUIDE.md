@@ -104,6 +104,31 @@ Payload handling:
 - when parsing fails, raw values are forwarded
 - `xreadgroup` returns an object map when `obj` is true, otherwise a flat field/value array
 
+Drain mode (blocking pops only):
+
+- config fields `drain` (`"single"` default, or `"batch"`) and `batchsize` (integer 2..1000,
+  default 100); a flow saved without them behaves as `"single"`
+- `single` sends one blocking command for each item
+- `batch` sends each item, then takes up to `batchsize - 1` more from the same key with one
+  non-blocking call (`lpop`, `rpop`, `zpopmin`, `zpopmax` with a count) and sends them in pop
+  order; then it blocks again
+- the first item goes out at once; the follow-up call uses `node.topic` (not the key in the
+  reply, which already has the ioredis `keyPrefix`); a full batch costs two round trips, a
+  lone item one extra call
+- the follow-up needs ACL permission for `LPOP`/`RPOP`/`ZPOPMIN`/`ZPOPMAX`; `LPOP`/`RPOP`
+  with a count need Redis 6.2 or later (Valkey supports them)
+- a failed follow-up logs `redis-in <command> follow-up <POP> error, retrying` and keeps the
+  retry status; the node resets it only after a follow-up works (an idle timeout does not)
+- `LPOP`/`RPOP` with a count reply an array, or `null` for an empty list; `ZPOPMIN`/`ZPOPMAX`
+  with a count reply `[]` when empty, a flat `[member, score, ...]` array under legacy mapping
+  and a nested `[[member, score], ...]` array under `replyMapping: "resp3"`; the node accepts
+  both (ioredis 6.1.1)
+- the batch is out of Redis before it is sent: a crash, a close, or a lost follow-up reply
+  loses the items it popped (single mode risks one item); after a reconnect ioredis can send an unanswered pop
+  again, so a lost reply can lose its items without a warning
+- an invalid `batchsize` is a configuration error (`node.error`, red `invalid batch size`
+  status, no connection)
+
 Recovery:
 
 - blocking loops (blpop/brpop/bzpop/xreadgroup) retry every error with capped backoff

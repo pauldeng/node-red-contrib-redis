@@ -75,6 +75,15 @@ module.exports = function (RED) {
     this.consumername = n.consumername;
     this.obj = n.obj;
     this.timeout = n.timeout;
+    this.drain = n.drain === "batch" ? "batch" : "single"; // flows saved before 4.0.0 have none
+    // Empty means the default 100. Only a number or a string of digits can be valid.
+    this.batchsize =
+      n.batchsize == null || n.batchsize === ""
+        ? 100
+        : typeof n.batchsize === "number" ||
+            (typeof n.batchsize === "string" && /^\d+$/.test(n.batchsize))
+          ? Number(n.batchsize)
+          : NaN;
     let node = this;
 
     // Validate before getConn so a bad configuration never opens a connection.
@@ -113,6 +122,25 @@ module.exports = function (RED) {
         node.status({ fill: "red", shape: "ring", text: "invalid timeout" });
         return;
       }
+    }
+
+    const popFollowUp = { blpop: "lpop", brpop: "rpop", bzpopmin: "zpopmin", bzpopmax: "zpopmax" }[
+      node.command
+    ];
+    const batch = popFollowUp !== undefined && node.drain === "batch";
+    if (
+      batch &&
+      !(Number.isInteger(node.batchsize) && node.batchsize >= 2 && node.batchsize <= 1000)
+    ) {
+      node.error(
+        "redis-in " +
+          node.command +
+          ": Batch size must be a whole number from 2 to 1000 (got " +
+          JSON.stringify(n.batchsize) +
+          ")."
+      );
+      node.status({ fill: "red", shape: "ring", text: "invalid batch size" });
+      return;
     }
 
     let client = getConn(this.server, n.id);
@@ -292,47 +320,80 @@ module.exports = function (RED) {
         }
       })();
     } else {
+      // data: [key, value] or, for bzpopmin/bzpopmax, [key, member, score]
+      const deliver = (data) => {
+        if (!running) return;
+        let payload = null;
+        const topic = data[0] || node.topic;
+        try {
+          if (node.command === "bzpopmin" || node.command === "bzpopmax") {
+            let member = data[1];
+            if (node.obj) {
+              try {
+                member = JSON.parse(data[1]);
+              } catch (e) {}
+            }
+            payload = { member: member, score: parseFloat(data[2]) };
+          } else if (node.obj) {
+            payload = JSON.parse(data[1]);
+          } else {
+            payload = data[1];
+          }
+        } catch (err) {
+          payload = data[1];
+        } finally {
+          node.send({ topic: topic, payload: payload });
+        }
+      };
       (async () => {
         let attempt = 0;
+        let followUpFailed = false; // the last failure was the follow-up pop
         while (running) {
+          let failing = node.command;
           try {
             const data = await client[node.command](node.topic, blockTimeout);
             if (!running) return;
-            if (attempt > 0) {
-              node.status({ fill: "green", shape: "dot", text: "connected" });
-            }
-            attempt = 0;
             if (data !== null && data.length >= 2) {
-              var payload = null;
-              var topic = data[0] || node.topic;
-              try {
-                if (node.command === "bzpopmin" || node.command === "bzpopmax") {
-                  // data: [key, member, score]
-                  let member = data[1];
-                  if (node.obj) {
-                    try {
-                      member = JSON.parse(data[1]);
-                    } catch (e) {}
+              deliver(data);
+              if (batch) {
+                // One non-blocking call takes the backlog. The node blocks on one key only,
+                // so use node.topic: data[0] has the keyPrefix already and ioredis would add
+                // it again. Replies with a count:
+                // - LPOP/RPOP: an array of values, or null for an empty list
+                // - ZPOPMIN/ZPOPMAX: flat [member, score, ...] (legacy mapping) or nested
+                //   [[member, score], ...] (replyMapping "resp3"), [] when empty
+                failing = node.command + " follow-up " + popFollowUp.toUpperCase();
+                const more = await client[popFollowUp](node.topic, node.batchsize - 1);
+                if (!running) return;
+                const sorted = popFollowUp.startsWith("z");
+                const items = Array.isArray(more) ? more : [];
+                if (sorted && !Array.isArray(items[0])) {
+                  // flat to pairs
+                  for (let i = 0; i < items.length; i += 2) {
+                    deliver([data[0], items[i], items[i + 1]]);
                   }
-                  payload = { member: member, score: parseFloat(data[2]) };
-                } else if (node.obj) {
-                  payload = JSON.parse(data[1]);
                 } else {
-                  payload = data[1];
+                  for (const item of items) {
+                    deliver(sorted ? [data[0], item[0], item[1]] : [data[0], item]);
+                  }
                 }
-              } catch (err) {
-                payload = data[1];
-              } finally {
-                node.send({
-                  topic: topic,
-                  payload: payload,
-                });
               }
+            }
+            if (batch && data !== null) {
+              followUpFailed = false; // the follow-up worked
+            }
+            // An idle timeout (empty reply) proves nothing while the follow-up still fails.
+            if (!followUpFailed) {
+              if (attempt > 0) {
+                node.status({ fill: "green", shape: "dot", text: "connected" });
+              }
+              attempt = 0;
             }
           } catch (e) {
             if (!running) break;
+            followUpFailed = failing !== node.command;
             attempt += 1;
-            node.warn("redis-in " + node.command + " error, retrying: " + e.message);
+            node.warn("redis-in " + failing + " error, retrying: " + e.message);
             node.status({ fill: "yellow", shape: "ring", text: "retrying" });
             try {
               await blockingSleep(blockingBackoffDelay(attempt), retry.signal);

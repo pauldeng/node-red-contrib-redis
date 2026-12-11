@@ -570,13 +570,36 @@ test.describe("Node-RED Redis editor", () => {
     await expect(page.locator("#node-input-groupname-row")).toBeHidden();
     await expect(page.locator("#node-input-consumername-row")).toBeHidden();
 
+    // Drain mode is for blocking pops only; the batch size only for the batch mode.
+    await expect(page.locator("#node-input-drain-row")).toBeVisible();
+    await expect(page.locator("#node-input-batchsize-row")).toBeHidden();
+    await setSelectValue(page, "#node-input-drain", "batch");
+    await expect(page.locator("#node-input-batchsize-row")).toBeVisible();
+    await setInputValue(page, "#node-input-batchsize", "1");
+    await expect(page.locator("#node-input-batchsize")).toHaveClass(/input-error/);
+    await setInputValue(page, "#node-input-batchsize", "");
+    await expect(page.locator("#node-input-batchsize")).not.toHaveClass(/input-error/); // 100
+    await setInputValue(page, "#node-input-batchsize", "250");
+    await expect(page.locator("#node-input-batchsize")).not.toHaveClass(/input-error/);
+    await page.locator("#node-dialog-ok").click();
+    await page.locator("#node-dialog-ok").waitFor({ state: "hidden" });
+    await page.evaluate(() => RED.editor.edit(RED.nodes.node("redis-in-1")));
+    await page.waitForSelector("#node-input-command", { state: "visible" });
+    await expect(page.locator("#node-input-drain")).toHaveValue("batch");
+    await expect(page.locator("#node-input-batchsize")).toHaveValue("250");
+    await expect(page.locator("#node-input-batchsize-row")).toBeVisible();
+
     await setSelectValue(page, "#node-input-command", "subscribe");
+    await expect(page.locator("#node-input-drain-row")).toBeHidden();
+    await expect(page.locator("#node-input-batchsize-row")).toBeHidden();
     await expect(page.locator("#node-input-timeout-row")).toBeHidden();
     await expect(page.locator("#node-input-groupname-row")).toBeHidden();
     await expect(page.locator("#node-input-consumername-row")).toBeHidden();
 
     await setSelectValue(page, "#node-input-command", "xreadgroup");
     await expect(page.locator("#node-input-timeout-row")).toBeHidden();
+    await expect(page.locator("#node-input-drain-row")).toBeHidden();
+    await expect(page.locator("#node-input-batchsize-row")).toBeHidden();
     await expect(page.locator("#node-input-groupname-row")).toBeVisible();
     await expect(page.locator("#node-input-consumername-row")).toBeVisible();
   });

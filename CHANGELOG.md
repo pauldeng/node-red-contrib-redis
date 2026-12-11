@@ -46,6 +46,15 @@ All notable changes to this project are documented here. This project follows
 
 ### Added
 
+- `redis-in` with BLPOP, BRPOP, BZPOPMIN or BZPOPMAX can drain in batches. Set **Drain** to
+  _In batches_ and set a **Batch size** from 2 to 1000 (default 100). After the blocking
+  command returns an item, the node takes up to batch size minus 1 more from the same key with
+  one `LPOP`, `RPOP`, `ZPOPMIN` or `ZPOPMAX` call. It sends the first item at once, then one
+  message for each item. A full batch costs two round trips, not one for each item. The
+  default, _One item per call_, does not change. The user needs ACL permission for the
+  follow-up command. `LPOP` and `RPOP` with a count need Redis 6.2 or later (Valkey supports
+  them). Batch mode removes the items from Redis before the node sends them. If Node-RED
+  stops or crashes first, or the follow-up reply is lost, those items are lost. After a reconnect, ioredis can send an unanswered pop again, so a lost reply can lose its items without a warning.
 - Add `examples/redis-instance.json`. It stores the client in global context. A function node
   uses it.
 - The editor code is now in `resources/redis-editor.js`. `redis.html` loads it with a script

@@ -9,7 +9,9 @@
 const { describe, it, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const { EventEmitter, on } = require("node:events");
-const { directRedis, redisConfigNode } = require("./helpers/deployment");
+const net = require("node:net");
+const { directRedis, redisConfigNode, redisOptions } = require("./helpers/deployment");
+const { onCommands } = require("./helpers/resp-peer");
 const { debug, flow, inject } = require("./helpers/flows");
 const { startNodeRed } = require("./helpers/node-red");
 
@@ -18,6 +20,7 @@ const CONFIG = redisConfigNode("config1", "Local");
 const T = { timeout: 60_000 }; // bounds each whole case, handshakes included
 const OK = { ok: true };
 const NOSUB_USER = "t4_redis_in_nosub";
+const NOPOP_USER = "t4_redis_in_nopop";
 
 // Records every MONITOR line. find() looks at the history first, then at live records, with a
 // deadline. nth counts matching records.
@@ -119,6 +122,7 @@ describe("redis-in on the real Node-RED harness", () => {
       await client.del(keys);
     }
     await client.acl("DELUSER", NOSUB_USER);
+    await client.acl("DELUSER", NOPOP_USER);
   }
 
   before(async () => {
@@ -714,6 +718,403 @@ return n === 9999 ? { payload: { ok: true } } : null;`,
       }
     }
   );
+
+  it(
+    "batch drain: 250 backlog items and an end marker, same shapes, few round trips",
+    T,
+    async () => {
+      // [command, follow-up, batch size, add item i (250 and 251: markers that sort last)]
+      const rows = [
+        ["blpop", "lpop", 2, (k, i) => client.rpush(k, JSON.stringify({ n: i }))],
+        ["brpop", "rpop", 7, (k, i) => client.lpush(k, JSON.stringify({ n: i }))],
+        [
+          "bzpopmin",
+          "zpopmin",
+          100,
+          (k, i) => client.zadd(k, i >= 250 ? 5000 + i : i, JSON.stringify({ n: i })),
+        ],
+        [
+          "bzpopmax",
+          "zpopmax",
+          100,
+          (k, i) => client.zadd(k, i >= 250 ? -5000 - i : 1000 - i, JSON.stringify({ n: i })),
+        ],
+      ];
+      const nodes = [];
+      for (const [command, , size, add] of rows) {
+        const id = `batch-${command}`;
+        const key = `${P}${id}`;
+        await client.del(key);
+        for (let i = 0; i < 250; i++) {
+          await add(key, i);
+        }
+        const sorted = command.startsWith("bz");
+        const score = (n) => {
+          if (n >= 250) {
+            return command === "bzpopmin" ? 5000 + n : -5000 - n;
+          }
+          return command === "bzpopmin" ? n : 1000 - n;
+        };
+        // 250 items and 2 markers: the check reports ok only after exactly 252 messages, in
+        // order, and any message after that one would be a failure record
+        const expected = Array.from({ length: 252 }, (_, n) => ({
+          topic: key,
+          payload: sorted ? { member: { n }, score: score(n) } : { n },
+        }));
+        nodes.push(
+          inNode(id, command, key, { obj: true, drain: "batch", batchsize: size }),
+          seqCheck(id, expected),
+          debug(`d-${id}`)
+        );
+      }
+      await nr.deploy([CONFIG, ...flow(nodes)]);
+      // marker 1 arrives when the backlog is drained and the node blocks again; marker 2
+      // arrives after the node has finished the cycle of marker 1 (its follow-up has run)
+      for (const [command, followUp, size, add] of rows) {
+        const key = `${P}batch-${command}`;
+        const backlog = Math.ceil(250 / size);
+        await mon.find((r) => r.args[0] === command && r.args[1] === key, { nth: backlog + 1 });
+        await add(key, 250);
+        await mon.find((r) => r.args[0] === followUp && r.args[1] === key, { nth: backlog + 1 });
+        await add(key, 251);
+      }
+      await expectOk(rows.map(([command]) => `batch-${command}`));
+      for (const [command, followUp, size] of rows) {
+        const key = `${P}batch-${command}`;
+        const batches = Math.ceil(250 / size) + 2; // the backlog batches and the 2 markers
+        await mon.find((r) => r.args[0] === command && r.args[1] === key, { nth: batches + 1 });
+        const mine = mon.records.filter((r) => r.args[1] === key);
+        const pops = mine.filter((r) => r.args[0] === command);
+        const follows = mine.filter((r) => r.args[0] === followUp);
+        assert.equal(pops.length, batches + 1, `${command}: one pop for each batch, 1 that blocks`);
+        assert.equal(follows.length, batches, `${command}: one ${followUp} for each batch`);
+        for (const { args } of follows) {
+          assert.equal(args[2], String(size - 1), `${followUp} takes batchsize - 1`);
+        }
+        const left = command.startsWith("bz") ? await client.zcard(key) : await client.llen(key);
+        assert.equal(left, 0, `${command}: nothing is left, so no later message can follow`);
+      }
+    }
+  );
+
+  it(
+    "batch drain reads the node's own key under a keyPrefix and replyMapping resp3",
+    T,
+    async () => {
+      const resp3 = { protocol: 3, replyMapping: "resp3" };
+      // [id, command, config options]
+      const rows = [
+        ["pfx-blpop", "blpop", { keyPrefix: "t4p:" }],
+        ["pfx-bzpopmin", "bzpopmin", { keyPrefix: "t4p:" }],
+        ["r3-blpop", "blpop", resp3],
+        ["r3-brpop", "brpop", resp3],
+        ["r3-bzpopmin", "bzpopmin", resp3],
+        ["r3-bzpopmax", "bzpopmax", resp3],
+      ];
+      const configs = [];
+      const nodes = [];
+      for (const [id, command, options] of rows) {
+        const prefix = options.keyPrefix ?? "";
+        const key = `${P}${id}`; // the key as the node names it, without the prefix
+        const real = prefix + key;
+        const decoy = prefix + real; // where a doubly prefixed follow-up would look
+        await client.del(real, decoy);
+        const sorted = command.startsWith("bz");
+        // 5 items with a batch of 3: the follow-up takes 2 and runs on a real backlog
+        for (let i = 0; i < 5; i++) {
+          const member = JSON.stringify({ n: i });
+          if (sorted) {
+            await client.zadd(real, command === "bzpopmin" ? i + 0.5 : 10 - i, member);
+          } else {
+            await (command === "blpop" ? client.rpush(real, member) : client.lpush(real, member));
+          }
+        }
+        if (prefix && sorted) {
+          await client.zadd(decoy, -1, '{"n":"decoy"}');
+        } else if (prefix) {
+          await client.rpush(decoy, '{"n":"decoy"}');
+        }
+        const expected = Array.from({ length: 5 }, (_, n) => ({
+          topic: real,
+          payload: sorted
+            ? { member: { n }, score: command === "bzpopmin" ? n + 0.5 : 10 - n }
+            : { n },
+        }));
+        configs.push(redisConfigNode(`cfg-${id}`, id, options));
+        nodes.push(
+          inNode(id, command, key, {
+            server: `cfg-${id}`,
+            obj: true,
+            drain: "batch",
+            batchsize: 3,
+          }),
+          seqCheck(id, expected),
+          debug(`d-${id}`)
+        );
+      }
+      await nr.deploy([CONFIG, ...configs, ...flow(nodes)]);
+      await expectOk(rows.map(([id]) => id));
+      for (const [id, command, options] of rows) {
+        const prefix = options.keyPrefix ?? "";
+        if (prefix) {
+          const decoy = prefix + prefix + `${P}${id}`;
+          const size = command.startsWith("bz")
+            ? await client.zcard(decoy)
+            : await client.llen(decoy);
+          assert.equal(size, 1, `${id}: the decoy is untouched`);
+        }
+      }
+    }
+  );
+
+  it(
+    "single drain (and an old flow without drain) pops one item per blocking call",
+    T,
+    async () => {
+      const rows = [
+        ["single-default", {}],
+        ["single-explicit", { drain: "single", batchsize: 5 }],
+      ];
+      const nodes = [];
+      for (const [id, extra] of rows) {
+        const key = `${P}${id}`;
+        await client.del(key);
+        await client.rpush(key, "a", "b", "c");
+        nodes.push(
+          inNode(id, "blpop", key, extra),
+          seqCheck(
+            id,
+            ["a", "b", "c"].map((payload) => ({ topic: key, payload }))
+          ),
+          debug(`d-${id}`)
+        );
+      }
+      await nr.deploy([CONFIG, ...flow(nodes)]);
+      await expectOk(rows.map(([id]) => id));
+      for (const [id] of rows) {
+        const key = `${P}${id}`;
+        await mon.find((r) => r.args[0] === "blpop" && r.args[1] === key, { nth: 4 });
+        const mine = mon.records
+          .filter((r) => r.args[1] === key && /pop/.test(r.args[0]))
+          .map((r) => r.args[0]);
+        assert.deepEqual(mine, ["blpop", "blpop", "blpop", "blpop"], `${id}: no follow-up pop`);
+      }
+    }
+  );
+
+  it("validates the batch size before connecting", T, async () => {
+    const rows = [
+      ["bs-zero", 0, "0"],
+      ["bs-one", 1, "1"],
+      ["bs-big", 1001, "1001"],
+      ["bs-text", "x", '"x"'],
+      ["bs-frac", 2.5, "2.5"],
+      ["bs-strfrac", "2.5", '"2.5"'],
+      ["bs-array", [2], "[2]"],
+    ];
+    // an empty value means 100; a numeric string is accepted
+    const valid = [
+      ["bs-empty", ""],
+      ["bs-str", "7"],
+    ];
+    const configs = [];
+    const nodes = [];
+    for (const [id, batchsize] of rows) {
+      nodes.push(
+        inNode(id, "bzpopmin", `${P}${id}`, {
+          server: `cfg-${id}`,
+          drain: "batch",
+          batchsize,
+        }),
+        debug(`${id}-chk`)
+      );
+      configs.push(redisConfigNode(`cfg-${id}`, id, { connectionName: `t4in-${id}` }));
+    }
+    for (const [id, batchsize] of valid) {
+      nodes.push(
+        inNode(id, "bzpopmin", `${P}${id}`, { server: `cfg-${id}`, drain: "batch", batchsize }),
+        debug(`${id}-chk`)
+      );
+      configs.push(redisConfigNode(`cfg-${id}`, id, { connectionName: `t4in-${id}` }));
+    }
+    await nr.deploy([CONFIG, ...configs, ...flow(nodes)]);
+    for (const [id, , shown] of rows) {
+      const escaped = shown.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      await nr.waitFor("error", (l) => new RegExp(`Batch size.*\\(got ${escaped}\\)`).test(l));
+      const hit = await nr.waitFor(
+        "status",
+        (d, rec) => rec.id === id && d.text === "invalid batch size"
+      );
+      assert.equal(hit.data.fill, "red");
+    }
+    const names = (await client.client("LIST")).match(/name=\S+/g) ?? [];
+    for (const [id] of rows) {
+      assert.ok(!names.includes(`name=t4in-${id}`), `${id} must not connect`);
+    }
+    for (const [id] of valid) {
+      await mon.find((r) => r.args[0] === "bzpopmin" && r.args[1] === `${P}${id}`);
+    }
+  });
+
+  it("a failing follow-up pop names its command and keeps the retry status", T, async () => {
+    const list = `${P}nopop`;
+    await client.del(list);
+    await client.rpush(list, "a", "b", "c");
+    await client.acl("SETUSER", NOPOP_USER, "on", ">nopop-pass", "~*", "&*", "+@all", "-lpop");
+    await nr.deploy([
+      CONFIG,
+      redisConfigNode("config-nopop", "NoPop", { username: NOPOP_USER, password: "nopop-pass" }),
+      ...flow(
+        inNode("nopop", "blpop", list, { server: "config-nopop", drain: "batch", batchsize: 5 }),
+        seqCheck(
+          "nopop",
+          ["a", "b", "c"].map((payload) => ({ topic: list, payload }))
+        ),
+        debug("d-nopop")
+      ),
+    ]);
+    // each item is sent at once, so all 3 arrive although every LPOP is refused
+    await expectOk(["nopop"]);
+    const warned = (l) => /redis-in blpop follow-up LPOP error, retrying: .*NOPERM/.test(l);
+    await nr.waitFor("log", warned, { sequence: [warned, warned] });
+    // A later blpop that works must not clear the retry status while the follow-up still fails.
+    // Status records keep their order, so the history between the first and the third
+    // "retrying" must hold no "connected" (the old reset sent one before each failure).
+    const isRetry = (d, rec) => rec.id === "nopop" && d.text === "retrying";
+    const first = await nr.waitFor("status", isRetry);
+    const third = await nr.waitFor("status", isRetry, {
+      after: first.seq - 1,
+      sequence: [isRetry, isRetry],
+    });
+    const next = await nr.waitFor(
+      "status",
+      (d, rec) => rec.id === "nopop" && (d.text === "connected" || rec.seq === third.seq),
+      { after: first.seq }
+    );
+    assert.equal(next.seq, third.seq, "no connected status between two follow-up failures");
+  });
+
+  it("an idle timeout does not clear a follow-up failure", T, async () => {
+    const list = `${P}nopop-idle`;
+    await client.del(list);
+    await client.rpush(list, "a");
+    await client.acl("SETUSER", NOPOP_USER, "on", ">nopop-pass", "~*", "&*", "+@all", "-lpop");
+    await nr.deploy([
+      CONFIG,
+      redisConfigNode("config-nopop", "NoPop", { username: NOPOP_USER, password: "nopop-pass" }),
+      ...flow(
+        inNode("idle", "blpop", list, {
+          server: "config-nopop",
+          drain: "batch",
+          batchsize: 5,
+          timeout: 1,
+        }),
+        seqCheck(
+          "idle",
+          ["a", "b"].map((payload) => ({ topic: list, payload }))
+        ),
+        debug("d-idle")
+      ),
+    ]);
+    const isRetry = (d, rec) => rec.id === "idle" && d.text === "retrying";
+    const first = await nr.waitFor("status", isRetry);
+    // the second BLPOP times out after 1 s and the third one is the proof that it did
+    await mon.find((r) => r.args[0] === "blpop" && r.args[1] === list, { nth: 3 });
+    await client.rpush(list, "b");
+    await expectOk(["idle"]);
+    const second = await nr.waitFor("status", isRetry, { after: first.seq });
+    const next = await nr.waitFor(
+      "status",
+      (d, rec) => rec.id === "idle" && (d.text === "connected" || rec.seq === second.seq),
+      { after: first.seq }
+    );
+    assert.equal(next.seq, second.seq, "no connected status after the idle timeout");
+  });
+
+  it(
+    "close while the follow-up reply is in flight: nothing is sent, the batch is lost",
+    T,
+    async () => {
+      const list = `${P}inflight`;
+      await client.del(list);
+      for (let i = 0; i < 250; i++) {
+        await client.rpush(list, String(i));
+      }
+      const target = redisOptions();
+      let held = false;
+      const buffered = [];
+      let toClient;
+      const proxy = net.createServer((socket) => {
+        toClient = socket;
+        socket.on("error", () => {});
+        const upstream = net.connect(target.port, target.host);
+        upstream.on("error", () => {});
+        socket.on("close", () => upstream.destroy());
+        onCommands(socket, (words, args, raw) => {
+          // set before the command goes out, so MONITOR seeing it means the reply is held
+          held ||= words[0] === "lpop" && args[1] === list;
+          upstream.write(raw);
+        });
+        upstream.on("data", (chunk) => (held ? buffered.push(chunk) : socket.write(chunk)));
+      });
+      proxy.listen(0, "127.0.0.1");
+      await on(proxy, "listening", { signal: AbortSignal.timeout(5000) }).next();
+      try {
+        await nr.deploy([
+          CONFIG,
+          redisConfigNode("config-proxy", "Proxy", {
+            host: "127.0.0.1",
+            port: proxy.address().port,
+          }),
+          ...flow(
+            inNode("inflight", "blpop", list, {
+              server: "config-proxy",
+              drain: "batch",
+              batchsize: 100,
+            }),
+            seqCheck("inflight", [{ topic: list, payload: "0" }]),
+            debug("d-inflight")
+          ),
+        ]);
+        await expectOk(["inflight"]); // the first item went out before the follow-up
+        await mon.find((r) => r.args[0] === "lpop" && r.args[1] === list);
+        await quiet(["inflight", "d-inflight"], async () => {
+          // the node is closed; the held reply (items 1 to 99) is dropped or never read
+          for (const chunk of buffered) {
+            if (!toClient.destroyed) {
+              toClient.write(chunk);
+            }
+          }
+        });
+        assert.equal(await client.llen(list), 150, "the 99 popped items are lost, 150 are left");
+      } finally {
+        toClient?.destroy();
+        proxy.close();
+      }
+    }
+  );
+
+  it("close while a batch node blocks: it takes and sends nothing", T, async () => {
+    const list = `${P}close-batch:list`;
+    await client.del(list);
+    await nr.deploy([
+      CONFIG,
+      ...flow(
+        inNode("close-batch", "blpop", list, { drain: "batch", batchsize: 100 }),
+        seqCheck("close-batch", [{ topic: list, payload: "late" }]),
+        debug("d-close-batch")
+      ),
+    ]);
+    const read = await mon.find((r) => r.args[0] === "blpop" && r.args[1] === list);
+    await quiet(["close-batch", "d-close-batch"], async () => {
+      assert.ok(
+        !(await client.client("LIST")).includes(`addr=${read.source} `),
+        "blocking connection is gone"
+      );
+      await client.rpush(list, "late", "later");
+    });
+    assert.equal(await client.llen(list), 2, "the closed node took nothing");
+  });
 
   it("reports a refused SUBSCRIBE and PSUBSCRIBE instead of staying green", T, async () => {
     await client.acl(
