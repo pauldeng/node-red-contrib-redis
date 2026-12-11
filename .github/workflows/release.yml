@@ -51,8 +51,9 @@ jobs:
             echo "Tag $GITHUB_REF_NAME is not of the form vX.Y.Z" >&2
             exit 1
           fi
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "Commit $GITHUB_SHA of $GITHUB_REF_NAME is not on main" >&2
+          # First parent only: a commit of a merged pull request branch is not a main commit.
+          if ! git rev-list --first-parent origin/main | grep -qx "$GITHUB_SHA"; then
+            echo "Commit $GITHUB_SHA of $GITHUB_REF_NAME is not a commit of main (first parent)" >&2
             exit 1
           fi
           node -e "const v=require('./package.json').version; if (v !== process.argv[1]) throw new Error('package.json ' + v + ' !== tag ' + process.argv[1])" "${GITHUB_REF_NAME#v}"
@@ -85,6 +86,10 @@ jobs:
           echo '{}' > package.json
           npm install --ignore-scripts --no-audit --no-fund node-red@5 "$PACK_DIR/$PACK_FILE"
           timeout 120 node "$GITHUB_WORKSPACE/.github/scripts/smoke.cjs" . "$(node -p "require('$GITHUB_WORKSPACE/package.json').name")"
+      # The release notes come from the CHANGELOG.md entry of the version. A missing entry
+      # stops the release here, before the publish.
+      - name: Make the release notes
+        run: node scripts/release-notes.js "${GITHUB_REF_NAME#v}" > "$PACK_DIR/release-notes.md"
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -92,6 +97,7 @@ jobs:
           path: |
             ${{ env.PACK_DIR }}/*.tgz
             ${{ env.PACK_DIR }}/SHA256SUMS
+            ${{ env.PACK_DIR }}/release-notes.md
           if-no-files-found: error
 
   publish:
@@ -167,3 +173,8 @@ jobs:
         run: |
           sha256sum -c SHA256SUMS
           gh release upload "$GITHUB_REF_NAME" --clobber --repo "$GITHUB_REPOSITORY" ./*.tgz SHA256SUMS
+      - name: Write the release notes
+        working-directory: package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME" --verify-tag --target "$GITHUB_SHA" --notes-file release-notes.md

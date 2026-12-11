@@ -38,7 +38,7 @@ jobs:
       - run: npm run check:async-style
       - run: node --test scripts/check-async-style.test.js
       - run: npm run check:docs
-      - run: node --test scripts/check-docs.test.js
+      - run: node --test scripts/check-docs.test.js scripts/release-notes.test.js
       - name: Lint the workflows (actionlint 1.7.12, config in .github/actionlint.yaml)
         if: matrix.npm == '12.2.3'
         run: >-

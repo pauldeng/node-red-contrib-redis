@@ -4,7 +4,7 @@ GitHub Actions is the only place that publishes the package. It uses npm trusted
 
 ## Branches
 
-`main` is the default branch and the only branch that ships. Base work on `main`. Merge it back into `main`.
+`main` is the default branch and the only branch that ships. Base work on `main`. Merge it back into `main` only through a pull request. The ruleset "Protect main" blocks a direct push, a force push and a deletion. It also needs all CI checks to pass on a branch that is up to date with `main`. No one can bypass it.
 
 ### Never recreate `master`
 
@@ -53,6 +53,7 @@ Delete a trusted publisher that has an empty environment (the 3.x setup). When t
 On GitHub, do these tasks before the first release. If the environment `release` does not exist, the first run creates it without a reviewer. Then no control stops the publish.
 
 - Create the environment `release` (Settings, Environments). Set the owner as the required reviewer. If the owner is the only reviewer, do not enable "Prevent self-review". Disable "Allow administrators to bypass configured protection rules". Set deployment branches and tags to "Selected branches and tags" with a **Tag** rule for `v*`.
+- Create the branch ruleset "Protect main" for the default branch. Restrict deletion and force push. Require a pull request and the CI checks. Set enforcement to **Active**. Require status checks to pass on a branch that is up to date with `main`, and require conversation resolution. Do not add a bypass actor.
 - Create a tag ruleset for `v*`. Restrict creation, update and deletion. Allow repository admins to bypass the rule. Set enforcement to **Active**, because a new ruleset is Disabled. A collaborator with write access can publish a GitHub Release from a current tag. The approval of the environment `release` is the control on the npm publish.
 - Keep **Enable release immutability** disabled (Settings, General, Releases). The `assets` job attaches files to the release after the release is published.
 
@@ -60,8 +61,8 @@ On GitHub, do these tasks before the first release. If the environment `release`
 
 1. Set `version` in `package.json`. Move the unreleased `CHANGELOG.md` entries under it.
 2. Run `npm run profile` against a local Redis. Fix each flag. See [Release profile check](TESTING.md#release-profile-check). Do not run it in CI. Put the numbers in the CHANGELOG entry.
-3. Merge to `main`.
-4. Publish a GitHub Release with the tag `v<version>`. The tag must be a stable `vX.Y.Z`. Its commit must be on `main`. It must be equal to the `package.json` version. If it is not, the workflow stops before it publishes.
+3. Open a pull request to `main`. When CI passes, merge it.
+4. Publish a GitHub Release with the tag `v<version>` on the newest commit of `main`, not on a commit of the pull request branch. The tag must be a stable `vX.Y.Z`. Its commit must be on the first-parent history of `main`. It must be equal to the `package.json` version. If it is not, the workflow stops before it publishes.
 
 ## Local release rehearsal
 
@@ -77,11 +78,11 @@ CI runs `actionlint` on the workflows. Its configuration is in `.github/actionli
 
 `release.yml` has three jobs.
 
-1. `pack` runs the full gate: Prettier, `npm audit --omit=dev`, `npm test` and the Playwright editor tests. It packs one tarball and checks the package files against the allowlist. It writes `SHA256SUMS`. It installs the tarball into a clean Node-RED 5 and loads all six node types. It uploads the tarball and `SHA256SUMS` as a workflow artifact.
+1. `pack` runs the full gate: Prettier, `npm audit --omit=dev`, `npm test` and the Playwright editor tests. It packs one tarball and checks the package files against the allowlist. It writes `SHA256SUMS`. It installs the tarball into a clean Node-RED 5 and loads all six node types. It makes `release-notes.md` from the `CHANGELOG.md` entry. It uploads the tarball, `SHA256SUMS` and `release-notes.md` as a workflow artifact.
 2. `publish` waits for the owner to approve the environment `release`. When `pack` passes, approve the environment. The job downloads the artifact and checks `SHA256SUMS` and the version. It publishes that tarball with provenance. If npm has this version with the same tarball, the job skips the publish. If npm has this version with a different tarball, the job fails.
-3. `assets` attaches the tarball and `SHA256SUMS` to the GitHub Release.
+3. `assets` attaches the tarball and `SHA256SUMS` to the GitHub Release. It writes the release notes. `pack` makes them from the `CHANGELOG.md` entry of the version (`scripts/release-notes.js`) before the publish. If the entry is missing, `pack` fails and the npm publish does not start. Complete the `CHANGELOG.md` entry before you tag. **Re-run failed jobs** uses the notes of the last `pack` that passed. A full re-run makes them again. To correct the notes of a published release, edit the release page after the last re-run. Each run of `assets` replaces the release notes.
 
-If `publish` or `assets` fails, use **Re-run failed jobs**. The re-run uses the artifact of the first `pack`, so npm and the release get the same file. If `pack` fails, or if you re-run all jobs, `pack` makes a new artifact. Then `publish` skips a version that npm has only if the new tarball is byte-identical. If the tarball is not byte-identical, it fails.
+If `publish` or `assets` fails, use **Re-run failed jobs**. The re-run uses the artifact of the last `pack` that passed, so npm and the release get the same file. If `pack` fails, or if you re-run all jobs, `pack` makes a new artifact. Then `publish` skips a version that npm has only if the new tarball is byte-identical. If the tarball is not byte-identical, it fails.
 
 ## Verify a release
 
