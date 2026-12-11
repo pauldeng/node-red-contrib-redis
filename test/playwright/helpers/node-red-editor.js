@@ -2,6 +2,7 @@
 
 const fs = require("node:fs/promises");
 const path = require("node:path");
+const { expect } = require("playwright/test");
 const { startNodeRed: startHarness } = require("../../helpers/node-red");
 
 function baseFlow(options) {
@@ -127,6 +128,7 @@ async function openRedisConfig(page) {
   });
   await page.waitForSelector("#node-config-dialog-edit-form", { state: "visible" });
   await page.waitForSelector("#node-config-input-name", { state: "visible" });
+  await waitForEditTray(page);
 }
 
 async function saveConfigDialog(page) {
@@ -173,9 +175,18 @@ async function setSelectValue(page, selector, value) {
   await page.locator(selector).dispatchEvent("change");
 }
 
+// About 150 ms after an edit tray opens, Node-RED focuses the first focusable element of the
+// tray body. fill() focuses a field and then sends keys in a separate step, so that late focus
+// can take the keys. Call this right after a tray opens, before the test types into it.
+async function waitForEditTray(page) {
+  await expect(page.locator(".red-ui-tray-body :focus")).toHaveCount(1);
+}
+
+// Expect: the field has the value before the change event, so a lost key fails here.
 async function setInputValue(page, selector, value) {
   const input = page.locator(selector);
   await input.fill(value);
+  await expect(input).toHaveValue(value);
   await input.dispatchEvent("change");
 }
 
@@ -209,6 +220,7 @@ async function runPingCheck(page) {
 }
 
 module.exports = {
+  waitForEditTray,
   openEditor,
   openRedisConfig,
   saveConfigDialog,

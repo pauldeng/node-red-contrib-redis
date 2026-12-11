@@ -12,6 +12,7 @@ const {
   saveConfigDialog,
   setCodeEditorValue,
   setInputValue,
+  waitForEditTray,
   setSelectValue,
   startNodeRed,
 } = require("./helpers/node-red-editor");
@@ -327,6 +328,7 @@ test.describe("Node-RED Redis editor", () => {
       RED.view.redraw(true);
       RED.editor.edit(RED.nodes.node("lua1"));
     });
+    await waitForEditTray(page);
 
     await page.waitForSelector("#node-input-func-editor", { state: "visible" });
     await expect(page.locator("#node-input-lua-lookup")).toBeVisible();
@@ -462,6 +464,7 @@ test.describe("Node-RED Redis editor", () => {
       RED.view.redraw(true);
       RED.editor.edit(RED.nodes.node("lua-fresh"));
     });
+    await waitForEditTray(page);
 
     await page.waitForSelector("#node-input-func-editor", { state: "visible" });
     await page.selectOption("#node-input-mode", "function");
@@ -507,6 +510,7 @@ test.describe("Node-RED Redis editor", () => {
       RED.view.redraw(true);
       RED.editor.edit(RED.nodes.node("lua-fn"));
     });
+    await waitForEditTray(page);
 
     await page.waitForSelector("#node-input-func-editor", { state: "visible" });
 
@@ -564,6 +568,7 @@ test.describe("Node-RED Redis editor", () => {
       RED.view.redraw(true);
       RED.editor.edit(RED.nodes.node("redis-in-1"));
     });
+    await waitForEditTray(page);
 
     await page.waitForSelector("#node-input-command", { state: "visible" });
     await expect(page.locator("#node-input-timeout-row")).toBeVisible();
@@ -595,6 +600,7 @@ test.describe("Node-RED Redis editor", () => {
     await page.locator("#node-dialog-ok").click();
     await page.locator("#node-dialog-ok").waitFor({ state: "hidden" });
     await page.evaluate(() => RED.editor.edit(RED.nodes.node("redis-in-1")));
+    await waitForEditTray(page);
     await page.waitForSelector("#node-input-command", { state: "visible" });
     await expect(page.locator("#node-input-drain")).toHaveValue("batch");
     await expect(page.locator("#node-input-batchsize")).toHaveValue("${BATCH_SIZE}"); // survives
@@ -628,6 +634,7 @@ test.describe("Node-RED Redis editor", () => {
     await page.evaluate(() => {
       RED.editor.edit(RED.nodes.node("redis-ping"));
     });
+    await waitForEditTray(page);
     await page.waitForSelector("#node-input-params", { state: "attached" });
 
     await expect(page.locator("#node-input-paramsType")).toHaveValue("json");
@@ -656,6 +663,7 @@ test.describe("Node-RED Redis editor", () => {
     await page.evaluate(() => {
       RED.editor.edit(RED.nodes.node("redis-ping"));
     });
+    await waitForEditTray(page);
     await page.waitForSelector("#node-input-command", { state: "visible" });
 
     const input = page.locator("#node-input-command");
@@ -863,6 +871,7 @@ test.describe("Node-RED Redis editor", () => {
       RED.view.redraw(true);
       RED.editor.edit(RED.nodes.node("cmd-fresh"));
     });
+    await waitForEditTray(page);
     await page.waitForSelector("#node-input-command", { state: "visible" });
     await expect(page.locator("#node-input-command")).toHaveValue("SET");
     await setInputValue(page, "#node-input-command", "");
@@ -878,6 +887,7 @@ test.describe("Node-RED Redis editor", () => {
     await page.evaluate(() => {
       RED.editor.edit(RED.nodes.node("redis-ping"));
     });
+    await waitForEditTray(page);
     await page.waitForSelector("#node-input-command", { state: "visible" });
 
     // The command field is a free-text input backed by a <datalist> of suggestions,
@@ -893,6 +903,7 @@ test.describe("Node-RED Redis editor", () => {
     await page.evaluate(() => {
       RED.editor.edit(RED.nodes.node("redis-ping"));
     });
+    await waitForEditTray(page);
     await page.waitForSelector("#node-input-command", { state: "visible" });
     await expect(page.locator("#node-input-command")).toHaveValue("MYMODULE.CALL");
     await page.locator("#node-dialog-cancel").click();

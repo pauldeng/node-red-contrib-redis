@@ -149,5 +149,6 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: deployment-logs-playwright-editor-${{ github.run_attempt }}
-          path: test-results/deployment-logs/
+          # Docker logs and the Playwright traces of failed tests.
+          path: test-results/
           if-no-files-found: ignore
