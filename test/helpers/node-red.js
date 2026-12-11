@@ -4,6 +4,7 @@
 // websocket. Rules: async/await only (A1) and no sleeps or polls (A2); timers exist only as
 // AbortSignal deadlines. Every /comms message and log line is recorded with a sequence number,
 // so waitFor() checks history after a cursor first and live events second.
+// `nodeArgs`: extra node flags for the child (for example --expose-gc, --cpu-prof).
 // Coverage: the child inherits process.env, so NODE_V8_COVERAGE collects redis.js and lib/.
 // V8 writes coverage only on a normal exit, so stop() sends SIGTERM and throws if it needed SIGKILL.
 // /comms batches records for about 50 ms, so a record can arrive after mark() although Node-RED
@@ -49,7 +50,12 @@ function decodeDebug(data) {
   }
 }
 
-async function startNodeRed({ settings = {}, timeoutMs = 30_000, log = false } = {}) {
+async function startNodeRed({
+  settings = {},
+  timeoutMs = 30_000,
+  log = false,
+  nodeArgs = [],
+} = {}) {
   const userDir = await mkdtemp(path.join(os.tmpdir(), "nr-redis-test-"));
   const bus = new EventEmitter();
   const records = [];
@@ -213,7 +219,7 @@ async function startNodeRed({ settings = {}, timeoutMs = 30_000, log = false } =
     );
     child = spawn(
       process.execPath,
-      [require.resolve("node-red/red.js"), "-u", userDir, "-s", settingsFile],
+      [...nodeArgs, require.resolve("node-red/red.js"), "-u", userDir, "-s", settingsFile],
       { stdio: ["ignore", "pipe", "pipe"], env: process.env } // env inherited: NODE_V8_COVERAGE
     );
     child.on("error", (err) => {

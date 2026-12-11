@@ -22,6 +22,7 @@
     "test:ci": "TEST_TIER=ci node scripts/run-deployment-tests.js",
     "test:playwright": "node scripts/run-playwright-tests.js",
     "test:playwright:coverage": "node --test test/playwright/check-editor-coverage.test.js && node test/playwright/check-editor-coverage.js",
+    "profile": "node --expose-gc scripts/profile.js",
     "test:node": "node --test",
     "test:node:all": "node --test --test-concurrency=1 test/*_spec.js",
     "check:async-style": "node scripts/check-async-style.js"

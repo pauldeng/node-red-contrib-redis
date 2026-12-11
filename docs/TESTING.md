@@ -236,6 +236,51 @@ handshake), so no extra address is needed.
 
 The Docker runner sets the good-host variables automatically for local deployments.
 
+## Release profile check
+
+Run this check on your machine before each release. Never run it in CI.
+
+1. Start a Redis. Set `REDIS_HOST` and `REDIS_PORT` if it is not `127.0.0.1:6379`.
+2. Run `npm run profile`. It starts Node.js with `--expose-gc`. It takes about one minute.
+3. Read the report. Each `FLAG` line is a failed threshold. The exit code is 1 when a flag is set.
+
+The script (`scripts/profile.js`) starts real Node-RED children with `--expose-gc`. A Function node
+in the flow reads `process.memoryUsage()` after a forced GC. Memory is sampled between batches of
+1,000 messages. The script uses no timers.
+
+| Check                | What it measures                                                                                                                                                          | Threshold                                                                                          |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| Package CPU share    | Share of non-idle CPU samples of the workload window in `redis.js` and `lib/`. Cases: `redis-command` (SET, GET), `redis-out` (RPUSH), `redis-in` (subscribe, xreadgroup) | At most 10 %                                                                                       |
+| Leaks over redeploys | 200 redeploys of a flow with every node type: heap after GC, `CLIENT LIST` count, sockets of the child                                                                    | Heap growth below 5 MB. Counts return to the start value                                           |
+| Memory under load    | Peak and after-GC heap and external, and peak rss, during the 10,000-message runs                                                                                         | Heap after GC grows less than 10 MB. External after GC grows less than 10 MB (two separate limits) |
+| Large replies        | Sampled peak growth for a 10 MB string, a 100,000-element LRANGE and a 100 x 100 KB xreadgroup batch                                                                      | Node peak at most 1.5 times the direct ioredis growth                                              |
+
+The thresholds are constants at the top of `scripts/profile.js`.
+
+- Each message case runs in its own Node-RED child. A Function node in the child profiles
+  each measured batch alone: it starts the profile before the batch and stops it when the batch
+  ends, before any memory probe. The warm-up batch is not profiled. The script adds the samples of
+  all batches and gates on the total share. An empty batch profile fails the check. A flagged case
+  keeps the profile of its last batch.
+- The report also shows messages per second, the scaffold rate (a flow with no Redis node) and the
+  microseconds per message above the scaffold. These numbers include the time of Node-RED and
+  ioredis. They are for information. No threshold applies to them. This check measures the code of
+  this package only.
+- The script waits for the expected `connected` or `subscribed` statuses before it sends load.
+  The redeploy check also fails when the flow opens no connection, when `CLIENT LIST` or the
+  child sockets do not return to the start value, or when the listener counts of the
+  `redis-instance` client grow.
+- A large reply is checked inside the child. The size must match, and the memory is read while
+  the reply is live. The report calls this a sampled peak. The script reads the same reply
+  through ioredis alone in the parent (largest of 3 runs, after a forced GC). The direct read
+  is a baseline for the memory that ioredis itself allocates. The gate compares the growth in the
+  Node-RED flow (this package, message delivery and the sink Function) with that baseline. The payload ratio is for information only, because ioredis and V8 need
+  many times the payload bytes for a reply of small strings.
+- When a memory check fails (heap or external growth, a large reply, the redeploy heap), the
+  script runs that case again with `--heap-prof` and takes a heap
+  snapshot before and after. It prints the kept paths and the constructors that grew most.
+- Set `PROFILE_MESSAGES` or `PROFILE_REDEPLOYS` (positive integers) to shorten a run. Redis keys use a per-run prefix. The script deletes them at the end.
+
 ## AWS MemoryDB
 
 MemoryDB tests are opt-in and use environment variables only. Do not commit MemoryDB

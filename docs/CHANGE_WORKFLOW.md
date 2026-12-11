@@ -183,8 +183,9 @@ not exist, the first run makes it without a reviewer, and nothing stops the publ
 Per release:
 
 1. Bump `version` in `package.json` and move the `CHANGELOG.md` unreleased entries under it.
-2. Merge to `main`.
-3. Publish a GitHub Release tagged `v<version>`. The tag must be a stable `vX.Y.Z`, its commit
+2. Run `npm run profile` against a local Redis and fix every flag ([Release profile check](TESTING.md#release-profile-check)). Never run it in CI. Record the numbers of the release in the CHANGELOG entry.
+3. Merge to `main`.
+4. Publish a GitHub Release tagged `v<version>`. The tag must be a stable `vX.Y.Z`, its commit
    must be on `main`, and the tag must equal the `package.json` version. If not, the workflow
    stops before it publishes.
 
