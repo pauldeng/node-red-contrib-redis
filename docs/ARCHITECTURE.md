@@ -1,24 +1,33 @@
 # Architecture
 
-This package is a classic Node-RED node module with one runtime file and one editor/help file.
+This package is a classic Node-RED node module with one runtime entry file (with helpers in `lib/`), one editor/help file, and one editor script.
 
-## Files and responsibilities
+## Code map
 
-`../redis.js`
+| File                        | Owns                                                                                                                                                     |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `redis.js`                  | The Node-RED entry point. Node constructors: `RedisConfig`, `RedisIn`, `RedisOut`, `RedisCmd`, `RedisLua`, `RedisInstance`.                              |
+| `lib/connections.js`        | The connection registry (`createConnections`: `getConn`, `disconnect`, status fan-out), `gracefulQuit`, client builders, `withMaintNotificationsCompat`. |
+| `lib/diagnostics.js`        | The `POST /redis-config/test` route (`registerDiagnostics`, `testRedisConnection`).                                                                      |
+| `lib/args.js`               | Pure helpers: `evaluateConnectionOptions`, `mergeSecrets`, `parseSecrets`, `dispatchCommandName`, `xaddFields`, `toPairs`.                               |
+| `redis.html`                | Editor node definitions (`defaults`, typedInput wiring), form templates, help text.                                                                      |
+| `resources/redis-editor.js` | Shared editor helpers: command list, secrets merge and extract, endpoint and option helpers, Lua templates and library fields.                           |
+| `package.json`              | Node-RED registration, scripts, the `files` allowlist.                                                                                                   |
+| `examples/`                 | Example flows.                                                                                                                                           |
 
-- exports the Node-RED module
-- registers all runtime node types
-- owns connection pooling and shutdown logic
+Find a symbol with `grep -n "function RedisLua" redis.js`. Do not rely on line numbers.
 
-`../redis.html`
+Where to read by feature:
 
-- registers all editor node definitions
-- defines forms, defaults, labels, help text, and command lists
-
-`../package.json`
-
-- registers the package with Node-RED
-- defines scripts and dependencies
+| Feature                           | Runtime                      | Editor             | Tests                                                                                                         |
+| --------------------------------- | ---------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------- |
+| Config and options                | `RedisConfig`, `lib/args.js` | `redis-config`     | `test/redis_credentials_spec.js`                                                                              |
+| Blocking inputs, pub/sub, streams | `RedisIn`                    | `redis-in`         | `test/redis_in_spec.js`                                                                                       |
+| Write commands                    | `RedisOut`                   | `redis-out`        | `test/redis_out_spec.js`                                                                                      |
+| Generic commands                  | `RedisCmd`                   | `redis-command`    | `test/redis_command_spec.js`, `test/redis_command_matrix_spec.js`, `test/redis_command_matrix_server_spec.js` |
+| Lua scripts and functions         | `RedisLua`                   | `redis-lua-script` | `test/redis_lua_spec.js`, `test/playwright/redis-editor.spec.js`                                              |
+| Context injection                 | `RedisInstance`              | `redis-instance`   | `test/redis_instance_spec.js`                                                                                 |
+| Shutdown and status               | `lib/connections.js`         | none               | `test/redis_status_spec.js`                                                                                   |
 
 ## Registered node types
 
@@ -33,7 +42,7 @@ Runtime and editor pairs:
 
 ## Connection model
 
-Module-level state in `redis.js`:
+Registry state in `lib/connections.js` (`createConnections`):
 
 - `connections` — id → live ioredis client
 - `usedConn` — id → reference count
@@ -45,36 +54,26 @@ existing client and increments `usedConn[id]`; `disconnect(id)` decrements it an
 the socket down when the count reaches 0. So a shared connection survives until the **last**
 referencing node closes. Getting an id key wrong silently changes who shares with whom.
 
-A per-node-type cheat-sheet of which id each node uses lives in `REFERENCE_MAP.md`
-(Connection-id quick reference). Keep the two in sync.
-
 ### Shared vs dedicated connections
 
-`redis-in`
+| Node               | Connection id             | Shared?             | Shutdown path                               |
+| ------------------ | ------------------------- | ------------------- | ------------------------------------------- |
+| `redis-in`         | `n.id`                    | dedicated per node  | forced disconnect (blocking)                |
+| `redis-out`        | `n.server`                | shared by config id | graceful quit                               |
+| `redis-command`    | `block ? n.id : n.server` | conditional         | `block` ? forced disconnect : graceful quit |
+| `redis-lua-script` | `block ? n.id : n.server` | conditional         | graceful quit                               |
+| `redis-instance`   | `n.id`                    | dedicated per node  | graceful quit                               |
 
-- uses `getConn(this.server, n.id)`
-- each node instance gets its own connection id
-- this matches subscriber and blocking-input needs
+Each shared key is `n.server`. This is the config node id string. It is never the display
+`name` of the config node. Two past bugs came from this mistake. `redis-lua-script` once used
+`n.server.name`, which is `undefined`, so all non-blocking Lua nodes shared one key. Then the
+shared paths used the display name. The default name is `"Local"`, so two different servers
+with that name shared one client. The `ROUTE_ROWS` table in `test/redis_command_spec.js` ("routes to its own config's DB") covers
+command, out and Lua nodes with two config nodes that share the name "Local". `test/redis_lua_spec.js` and `test/redis_sentinel_deployment_spec.js` count
+named `CLIENT LIST` entries to prove the `block ? n.id : n.server` split.
 
-`redis-out`
-
-- uses `getConn(this.server, n.server)`
-- write nodes share by config-node id
-
-`redis-command`
-
-- uses `n.id` when `block` is true
-- otherwise shares by config-node id (`n.server`)
-
-`redis-lua-script`
-
-- uses a block-sensitive connection id path
-- non-blocking mode shares by config-node id (`n.server`)
-- treat this area as high-risk and verify intent before changing it
-
-`redis-instance`
-
-- uses a per-node id and stores the client into Node-RED context
+Confirm intent with the owner before you change an id key. It controls subscriber mode,
+blocking behavior, status, and shutdown.
 
 ## Status model
 
@@ -108,7 +107,7 @@ Used for non-blocking connections.
 
 ### Forced path
 
-Used for blocking `redis-in` shutdown.
+Used for blocking `redis-in` shutdown and for `redis-command` with `block` set.
 This intentionally skips `quit()` and disconnects immediately because blocking commands can keep `QUIT` queued behind an in-flight command.
 
 ## Node behavior summary

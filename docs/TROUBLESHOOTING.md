@@ -32,9 +32,9 @@ Symptoms:
 - failures are clustered in one command family spec
 
 First confirm the deployment under test uses the expected image. The primary matrix pulls the
-current Redis or Valkey `latest` image once per test run, verifies the engine reported by
+pinned Redis or Valkey image tags once per test run, verifies the engine reported by
 `INFO server`, and logs its resolved version. Redis 8.10-specific tests are capability-gated;
-they run when the selected latest image provides the feature and skip cleanly otherwise.
+they run when the selected image provides the feature and skip cleanly otherwise.
 
 ## Stale Test Keys
 
@@ -91,8 +91,8 @@ Symptoms:
 - intermittent pub/sub test timeouts
 - publish command succeeds but subscriber receives nothing
 
-Delay publishing until the subscriber node is loaded and connected. Existing tests use short
-`setTimeout` delays for this reason.
+Publish only after the subscriber node reports the `subscribed` status. Tests wait for that
+status event. Do not use a fixed delay.
 
 ## Blocking Commands
 
@@ -162,5 +162,4 @@ it applies to every client. Keep both off in shared environments.
 - Runtime/editor behavior: `docs/NODE_GUIDE.md`
 - Connection lifecycle: `docs/ARCHITECTURE.md`
 - Test requirements: `docs/TESTING.md`
-- Safe edit workflow: `docs/CHANGE_WORKFLOW.md`
-- Source map: `docs/REFERENCE_MAP.md`
+- Code map: `docs/ARCHITECTURE.md`

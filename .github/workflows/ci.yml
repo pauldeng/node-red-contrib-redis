@@ -37,6 +37,8 @@ jobs:
       - run: npx prettier --check .
       - run: npm run check:async-style
       - run: node --test scripts/check-async-style.test.js
+      - run: npm run check:docs
+      - run: node --test scripts/check-docs.test.js
       - run: npm audit --omit=dev
       - name: Pack and check the package contents
         run: |

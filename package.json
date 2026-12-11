@@ -25,7 +25,8 @@
     "profile": "node --expose-gc scripts/profile.js",
     "test:node": "node --test",
     "test:node:all": "node --test --test-concurrency=1 test/*_spec.js",
-    "check:async-style": "node scripts/check-async-style.js"
+    "check:async-style": "node scripts/check-async-style.js",
+    "check:docs": "node scripts/check-docs.js"
   },
   "repository": {
     "type": "git",

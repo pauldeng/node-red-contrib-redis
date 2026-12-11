@@ -100,7 +100,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # The environment "release" has a required reviewer (the owner): the publish waits for the
-    # approval. See docs/CHANGE_WORKFLOW.md. The npm trusted publisher names this environment.
+    # approval. See docs/RELEASE.md. The npm trusted publisher names this environment.
     environment: release
     permissions:
       id-token: write # the OIDC identity that npm trusted publishing uses

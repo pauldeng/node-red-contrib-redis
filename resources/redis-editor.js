@@ -179,7 +179,7 @@ var RedisEditor = (function () {
     return copy;
   }
 
-  // Suggestions for the redis-command Command field. Test: redis_8_10_commands_spec.js.
+  // Suggestions for the redis-command Command field. Test: redis_command_datalist_spec.js.
   var COMMANDS = [
     "ACL",
     "APPEND",

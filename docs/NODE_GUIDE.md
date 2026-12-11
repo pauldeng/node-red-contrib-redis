@@ -69,7 +69,7 @@ Secret storage:
 - in JSON mode, passwords are extracted into a `text`-type `secrets` credential (encrypted,
   out of `flows.json`) and merged back into `options` at runtime (`mergeSecrets`) and on editor
   load; `extractSecrets` (editor-only) strips them on save. The `mergeSecrets` copies in
-  `redis.js` and `redis.html` must stay in sync
+  `lib/args.js` and `resources/redis-editor.js` must stay in sync
 - a legacy password still embedded in `options` keeps working (merge is a no-op without a
   credential) and migrates to the credential when the config is reopened and saved
 - `env` mode is untouched — the secret stays in the environment
@@ -231,7 +231,7 @@ legacy flat-array reply shape for **HRANDFIELD** `WITHVALUES`, **VSIM** `WITHSCO
 `ZREVRANGEBYSCORE`), all apply regardless of the saved command's case — ioredis only
 registers these argument/reply transforms under the exact lowercase spelling, so this node
 normalizes dispatch for those eighteen command names only (`CASE_SENSITIVE_TRANSFORM_COMMANDS`
-in `redis.js`); every other command (including **HGETALL**, whose case-sensitive reply
+in `lib/args.js`); every other command (including **HGETALL**, whose case-sensitive reply
 transformer this node deliberately bypasses, returning a flat array instead of an object) is
 sent with whatever case was saved.
 

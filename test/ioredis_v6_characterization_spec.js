@@ -5,14 +5,14 @@
 // e.g. "xread", never "XREAD"). redis-command dispatches whatever case is saved on the node
 // — the editor now suggests uppercase — so these commands would bypass ioredis's reply
 // legacy-shape mapping without the dispatch layer normalizing their case first (see
-// CASE_SENSITIVE_TRANSFORM_COMMANDS / dispatchCommandName in redis.js).
+// CASE_SENSITIVE_TRANSFORM_COMMANDS / dispatchCommandName in lib/args.js).
 //
 // The first suite pins the (ioredis v6, RESP3, legacy reply mapping) reply shapes for HRANDFIELD
 // WITHVALUES, VSIM WITHSCORES, XREAD, XREADGROUP, and the ten ioredis "sorted-set pair"
 // commands (zdiff/zinter/zpopmax/zpopmin/zunion/zrandmember/zrange/zrangebyscore/zrevrange/
 // zrevrangebyscore), verified to match the pre-upgrade ioredis v5/RESP2 shapes. It runs them
 // through redis-command on the real Node-RED harness; each shape is checked inside the flow.
-// See docs/superpowers/specs/2026-08-08-ioredis-v6-resp3-unix-socket-release-plan.md.
+// Design history: see CHANGELOG.md (ioredis v6 migration).
 const { describe, it, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const { on, once } = require("node:events");

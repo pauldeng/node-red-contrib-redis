@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 "use strict";
 
-// Owner rules A1 and A2 (docs/CHANGE_WORKFLOW.md):
+// Owner rules A1 and A2 (AGENTS.md and docs/TESTING.md):
 // A1: async/await with try/catch only. No Promise constructor, no Promise.* helpers, no
 //     .then/.catch/.finally calls. Nothing exempts A1.
 // A2: no sleep, fixed delay or poll interval. A wait is an event with a deadline

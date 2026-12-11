@@ -83,20 +83,20 @@ lines 93, branches 87, functions 94.
 | Before T4, standalone only                                      | 95.13 | 86.81    | 95        |
 
 Uncovered runtime lines (all local deployments merged, 2026-12-11), each accepted for the
-reason given. Line numbers drift; the code is named so the entry can be found again.
+reason given. Each entry names the code. Line numbers are not listed, because they go out of date.
 
-| Where                                                                                                                          | Why it is not covered                                                                                                            |
-| ------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
-| `redis.js` 149-150, 167-174, 179: `redis-in` subscribe error after close, terminal connect failure                             | Race windows (an error after close; a client that ends during connect) a flow cannot time reliably                               |
-| `redis.js` 545-546: Lua library load with no cluster master                                                                    | A live cluster always has masters; ioredis fails earlier when none is known                                                      |
-| `redis.js` 582-583, 594: shared Lua library load failure                                                                       | The load error path for a second waiting node; the single-node failure path is covered                                           |
-| `redis.js` 659-661: `redis-lua-script` input after close                                                                       | Node-RED stops delivering input to a closed node                                                                                 |
-| `redis.js` 753-761, 772-773: context store given as a module object                                                            | The harness passes settings as JSON, so a store can only be named by string                                                      |
-| `redis.js` 830-831: `redis-instance` context write that throws                                                                 | No real store throws on `set` with a valid key                                                                                   |
-| `lib/args.js` 25-28, 56, 65-66, 99-100: empty env name, non-object secrets, bad stored JSON                                    | Defensive input guards; the editor never sends these shapes                                                                      |
-| `lib/connections.js` 59-62: cluster client from a non-array options value                                                      | Cluster options from the editor are always an array or a cluster flag with an options object                                     |
-| `lib/connections.js` 129-130: non-abort error in the QUIT wait                                                                 | `once()` with only an abort signal rejects with AbortError alone                                                                 |
-| `lib/diagnostics.js` 132-133, 192-193, 226-227, 237-242: ROLE error rethrow, log without node, late respond after the deadline | Race windows after the route deadline and a ROLE failure other than NOPERM; the deadline path itself is covered by the slow spec |
+| Where                                                                                       | Why it is not covered                                                                                                            |
+| ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `redis.js`: `redis-in` subscribe error after close, terminal connect failure                | Race windows (an error after close; a client that ends during connect) a flow cannot time reliably                               |
+| `redis.js`: Lua library load with no cluster master                                         | A live cluster always has masters; ioredis fails earlier when none is known                                                      |
+| `redis.js`: shared Lua library load failure                                                 | The load error path for a second waiting node; the single-node failure path is covered                                           |
+| `redis.js`: `redis-lua-script` input after close                                            | Node-RED stops delivering input to a closed node                                                                                 |
+| `redis.js`: context store given as a module object                                          | The harness passes settings as JSON, so a store can only be named by string                                                      |
+| `redis.js`: `redis-instance` context write that throws                                      | No real store throws on `set` with a valid key                                                                                   |
+| `lib/args.js`: empty env name, non-object secrets, bad stored JSON                          | Defensive input guards; the editor never sends these shapes                                                                      |
+| `lib/connections.js`: cluster client from a non-array options value                         | Cluster options from the editor are always an array or a cluster flag with an options object                                     |
+| `lib/connections.js`: non-abort error in the QUIT wait                                      | `once()` with only an abort signal rejects with AbortError alone                                                                 |
+| `lib/diagnostics.js`: ROLE error rethrow, log without node, late respond after the deadline | Race windows after the route deadline and a ROLE failure other than NOPERM; the deadline path itself is covered by the slow spec |
 
 Test time per deployment (2026-12-11). Local `npm test`: single-noauth, single-auth,
 valkey-noauth and valkey-auth about 31-32 s each, sentinel-auth and valkey-sentinel-auth 15 s,
@@ -323,6 +323,8 @@ Node behavior and lifecycle:
 - `redis_out_spec.js` — `redis-out`: `xadd`/`zadd`/list payload shaping
 - `redis_command_spec.js` — `redis-command` argument and Params rows, SELECT warning, Block mode, and the "routes to its own config's DB" table for command, out and Lua
 - `redis_status_spec.js` — real Node-RED harness: reachable/unreachable status for every node type (one table), `CLIENT KILL` reconnect, join while reconnecting, graceful close (QUIT count, rejected-QUIT proxy), missing config, maintNotifications rule, and the `POST /redis-config/test` route (success, redaction, Sentinel `ROLE`). It picks its own closed port
+- `redis_connections_spec.js` — connection registry: sharing keys, reference counts, close
+- `redis_status_slow_spec.js` — stalled-peer deadlines and bounded close (local only)
 - `redis_instance_spec.js` — `redis-instance` client in flow/global context, close clears it, and the context-store rule. One Node-RED child for each `contextStorage` layout (settings are JSON, so a `require()`d store module object cannot be tested)
 - `redis_credentials_spec.js` — `redis-config` secret merge: fake servers record the AUTH each configuration sends (single, legacy, env, cluster, Sentinel); `GET /flows` shows no secret; a guarded end-to-end auth case in the auth stage
 
@@ -359,7 +361,7 @@ WITHSCORES`, `XREAD`, `XREADGROUP`, and the ten ioredis "sorted-set pair" comman
   through `redis-command` in uppercase (the case the editor saves/suggests). These commands
   have case-sensitive argument/reply transformers in ioredis v6, so this file is the
   known-good baseline the `CASE_SENSITIVE_TRANSFORM_COMMANDS` dispatch-set extension in
-  `redis.js` must keep passing; the `VSIM` case self-skips via `COMMAND INFO` when Vector Sets
+  `lib/args.js` must keep passing; the `VSIM` case self-skips via `COMMAND INFO` when Vector Sets
   are unsupported
 
 Deployment topology coverage:
@@ -459,7 +461,23 @@ streams, blocking commands, transactions (Sentinel only) and Lua.
 
 When behavior changes, add or adjust the narrowest test in the matching spec that fails
 before the change and passes after. Prefer extending an existing spec. If you add, rename,
-or remove a spec file, update `REFERENCE_MAP.md`, this file, and the maintainer skill file.
+or remove a spec file, update this file.
+
+## Change checklist
+
+A change is complete when runtime, editor, help text, tests, examples and docs agree. Check each
+item that your change touches.
+
+- Runtime behavior changed: update the node section in `NODE_GUIDE.md`.
+- Connection id, reference count or shutdown path changed: update `ARCHITECTURE.md`.
+- User-visible behavior changed: update the help block in `redis.html` and add a `CHANGELOG.md`
+  entry. Put changes to existing flow behavior under **Breaking changes**.
+- Node type or `defaults` field added: update `README.md`.
+- Test file added, renamed or removed: update the layout list in this file.
+- Pattern easier to discover with a flow: add or update a file in `examples/`.
+- Run `npm run check:docs` after you edit a doc.
+
+Husky runs `lint-staged` (Prettier on staged files) and then `npm test` on pre-commit. A missing Docker or a failing deployment blocks the commit.
 
 ## Dependency audit
 
