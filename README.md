@@ -168,6 +168,10 @@ Sentinel mode uses a master name and the Sentinel endpoints:
 If the Sentinel nodes need auth or TLS, use `sentinelUsername`, `sentinelPassword`, and
 `sentinelTLS`.
 
+The **Role** select sets the server: **Master** (default), **Replica** (`"role": "slave"`), or
+**Replica with master fallback** (`"role": "slave-master"`). By default, a replica rejects writes. Use a
+replica role only for read-only flows, with a second config node for writers.
+
 ### Environment Variables
 
 Select **ConnString > Environment variable**. Then enter the variable name. The value can be one

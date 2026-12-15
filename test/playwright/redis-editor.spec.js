@@ -984,11 +984,60 @@ test.describe("Node-RED Redis editor", () => {
       expect(result.secrets).not.toHaveProperty("sentinelPassword");
     });
 
+    await test.step("the Role select writes role, and Master removes it", async () => {
+      for (const [value, role] of [
+        ["slave-master", "slave-master"],
+        ["slave", "slave"],
+        ["master", undefined],
+      ]) {
+        // Replica values start with no role key, so they must write it. Master starts with
+        // "slave", so it must remove it.
+        const start = kept();
+        if (role) {
+          delete start.role;
+        }
+        await load(start, secrets);
+        await setSelectValue(page, "#redis-config-sentinel-role", value);
+        const expected = structuredClone(start);
+        if (role) {
+          expected.role = role;
+        } else {
+          delete expected.role;
+        }
+        expect(await saved()).toEqual({ options: expected, secrets });
+        await openRedisConfig(page);
+        await expect(page.locator("#redis-config-sentinel-role")).toHaveValue(value);
+        await page.locator("#node-config-dialog-cancel").click();
+        await page.locator("#node-config-dialog-edit-form").waitFor({ state: "hidden" });
+      }
+    });
+
+    await test.step("a JSON edit of role updates the Role select", async () => {
+      await load(fixture, secrets);
+      await expect(page.locator("#redis-config-sentinel-role")).toHaveValue("slave");
+      await page.evaluate(() => {
+        const node = RED.nodes.node("redis-config-1");
+        const options = JSON.parse(node.redisConfigOptionsEditor.getValue());
+        options.role = "slave-master";
+        node.redisConfigOptionsEditor.setValue(JSON.stringify(options), -1);
+      });
+      // The form reads the JSON when the JSON editor loses the focus.
+      await page.locator("#red-ui-tab-redis-config-tab-options").click();
+      await page.locator("#redis-config-options-editor").click();
+      await page.locator("#node-config-input-name").click();
+      await page.locator("#red-ui-tab-redis-config-tab-connection").click();
+      await expect(page.locator("#redis-config-sentinel-role")).toHaveValue("slave-master");
+      await page.locator("#node-config-dialog-cancel").click();
+      await page.locator("#node-config-dialog-edit-form").waitFor({ state: "hidden" });
+    });
+
     await test.step("Sentinel to Single and back starts from the Sentinel defaults", async () => {
       await load(fixture, secrets);
       await setSelectValue(page, "#redis-config-mode", "single");
       await setSelectValue(page, "#redis-config-mode", "sentinel");
+      await expect(page.locator("#redis-config-sentinel-role")).toHaveValue("master");
       const result = await saved();
+      expect(result.options).not.toHaveProperty("role");
       expect(result.options.name).toBe("mymaster");
       expect(result.options.sentinels).toEqual([{ host: "127.0.0.1", port: 26379 }]);
       expect(result.options).not.toHaveProperty("sentinelUsername");

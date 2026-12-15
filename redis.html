@@ -12,8 +12,8 @@
   #redis-config-tab-connection,
   #redis-config-tab-options {
     box-sizing: border-box;
-    min-height: 380px;
-    height: 100%;
+    /* A tall form grows past the tray height; the Test row stays below it. */
+    min-height: max(380px, 100%);
     padding-bottom: 58px;
     position: relative;
   }
@@ -518,6 +518,14 @@
         if (edited("#redis-config-sentinel-master")) {
           base.name = ($("#redis-config-sentinel-master").val() || "mymaster").trim();
         }
+        if (edited("#redis-config-sentinel-role")) {
+          var role = $("#redis-config-sentinel-role").val();
+          if (role === "slave" || role === "slave-master") {
+            base.role = role;
+          } else {
+            delete base.role;
+          }
+        }
         if (edited("#redis-config-sentinel-username")) {
           var username = ($("#redis-config-sentinel-username").val() || "").trim();
           if (username) {
@@ -595,7 +603,8 @@
           ""
         );
         $("#redis-config-sentinel-tls").prop("checked", false);
-        $("#redis-config-sentinel-section input").removeData("edited");
+        $("#redis-config-sentinel-role").val("master");
+        $("#redis-config-sentinel-section input, #redis-config-sentinel-role").removeData("edited");
         setListItems("#redis-config-sentinel-nodes", [], 26379);
         isSyncing = false;
       }
@@ -645,10 +654,15 @@
           }
         } else if (mode === "sentinel") {
           $("#redis-config-sentinel-master").val(options.name || "mymaster");
+          $("#redis-config-sentinel-role").val(
+            options.role === "slave" || options.role === "slave-master" ? options.role : "master"
+          );
           $("#redis-config-sentinel-username").val(options.sentinelUsername || "");
           $("#redis-config-sentinel-password").val(options.sentinelPassword || "");
           $("#redis-config-sentinel-tls").prop("checked", !!options.sentinelTLS);
-          $("#redis-config-sentinel-section input").removeData("edited");
+          $("#redis-config-sentinel-section input, #redis-config-sentinel-role").removeData(
+            "edited"
+          );
           $("#redis-config-sentinel-nodes").editableList("empty");
           options.sentinels.forEach(function (item) {
             $("#redis-config-sentinel-nodes").editableList("addItem", {
@@ -961,9 +975,12 @@
         }
       );
       // Bound before the sync handler: the sync reads these marks.
-      $("#redis-config-sentinel-section input").on("input change", function () {
-        $(this).data("edited", true);
-      });
+      $("#redis-config-sentinel-section input, #redis-config-sentinel-role").on(
+        "input change",
+        function () {
+          $(this).data("edited", true);
+        }
+      );
       $("#redis-config-connection-tab input, #redis-config-connection-tab select").on(
         "change keyup",
         syncConnectionToEditor
@@ -1201,6 +1218,15 @@
                       <label for="redis-config-sentinel-master"><i class="fa fa-tag"></i> Name</label>
                       <input type="text" id="redis-config-sentinel-master" class="redis-config-half-input" placeholder="mymaster">
                   </div>
+                  <div class="form-row">
+                      <label for="redis-config-sentinel-role"><i class="fa fa-random"></i> Role</label>
+                      <select id="redis-config-sentinel-role" class="redis-config-half-input">
+                          <option value="master">Master</option>
+                          <option value="slave">Replica</option>
+                          <option value="slave-master">Replica with master fallback</option>
+                      </select>
+                      <div class="form-tips" style="margin-top: 6px;">By default, a replica rejects writes. Use a replica role only for read-only flows.</div>
+                  </div>
                   <div class="form-row" style="margin-bottom: 2px;">
                       <label><i class="fa fa-server"></i> Sentinels</label>
                   </div>
@@ -1287,7 +1313,7 @@ Connection tab fields:
 - **Single**: a **Transport** of **TCP** (host, port, TLS) or **Unix socket** (a local socket path). It also has an optional ACL username, an optional ACL password, and a logical database.
 - **Redis Cluster**: one or more startup nodes. Each node has an optional ACL username, an optional ACL password, and TLS.
 - **AWS MemoryDB / ElastiCache**: a cluster configuration endpoint with an optional ACL username and password. TLS is on for this provider.
-- **Sentinel**: the Sentinel master name, the Sentinel endpoints (host and port), and one Sentinel user, password, and TLS setting for all endpoints. These three fields become `sentinelUsername`, `sentinelPassword`, and `sentinelTLS`. The form changes only the keys of the fields that you edit. It keeps all other keys, for example `role`, `db`, and the data node `username` and `tls`. To set these other keys, use the JSON editor. The editor removes a `password` key from an endpoint, because ioredis does not use it. Use the Sentinel password field.
+- **Sentinel**: the Sentinel master name, the **Role**, the Sentinel endpoints (host and port), and one Sentinel user, password, and TLS setting for all endpoints. These three fields become `sentinelUsername`, `sentinelPassword`, and `sentinelTLS`. The form changes only the keys of the fields that you edit. It keeps all other keys, for example `db` and the data node `username` and `tls`. To set these other keys, use the JSON editor. The editor removes a `password` key from an endpoint, because ioredis does not use it. Use the Sentinel password field.
 
 #### Secret storage
 
@@ -1370,7 +1396,15 @@ The AWS MemoryDB / ElastiCache provider saves the endpoint as one startup node w
 Sentinel mode saves an options object for ioredis Sentinel. It has a master `name` and a `sentinels` array.
 
 - If the Redis master and replicas need ACL authentication, add `username` and `password` at the top level of **ConnString**.
-- If the Sentinel endpoints need authentication or TLS, use `sentinelUsername`, `sentinelPassword`, and `sentinelTLS`.
+- If the Sentinel endpoints need authentication or TLS, use `sentinelUsername`, `sentinelPassword`, and `sentinelTLS`. The **Sentinel TLS** checkbox sets `sentinelTLS`. For TLS to the Redis server that Sentinel finds, also set `tls` and `"enableTLSForSentinelMode": true` in **ConnString**.
+
+The **Role** select sets which server the connection uses. The role applies to every node that uses this config node, also to nodes with their own connection.
+
+- **Master** (default): the master. The options get no `role` key.
+- **Replica** (`"role": "slave"`): a replica only. The connection does not go to the master.
+- **Replica with master fallback** (`"role": "slave-master"`): a replica first. ioredis asks the Sentinels in order. It chooses an eligible replica from the first Sentinel that reports one. If no Sentinel reports an eligible replica, and at least one Sentinel answers that it has none, ioredis does a second pass: it asks for the master, but only the Sentinels that gave that answer. If no Sentinel answers, ioredis tries again as its retry settings tell it, and does not ask for the master. A replica that does not answer does not start the second pass. After a fallback, the connection stays on the master until it connects again, so writes can then succeed.
+
+By default, a replica rejects writes with `READONLY`. Use a replica role only for read-only flows, and use a second config node with **Master** for writers. These need the master: writes in **redis-out** and **redis-command**, blocking pops, **redis-in** `xreadgroup` (the group must exist; the node tries again on `NOGROUP`, and the read changes the group), Lua scripts that write, Lua Function loading, and a **redis-instance** client that writes. `PUBLISH` (also in **redis-out**) works on a replica, but only the subscribers of that replica get the message. Some commands that only read are write commands for Redis and also fail on a replica. Use the read-only form, for example `SORT_RO` and not `SORT`. A Lua script that starts with `#!lua` needs `flags=no-writes`, also with `EVAL_RO`. Data on a replica can be older than on the master.
 
 #### Maintenance notifications
 

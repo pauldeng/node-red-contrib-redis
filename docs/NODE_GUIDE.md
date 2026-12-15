@@ -25,6 +25,7 @@ Key implementation points:
 - The editor opens a saved environment-variable config on the ConnString tab with the variable name selected. It opens a saved JSON config on the Connection tab.
 - When an environment variable supplies the connection options, the Connection tab is read-only. It is editable again when you select JSON.
 - Single mode has a **Transport** selector with the options TCP (default) and Unix socket. The selector applies to Single mode only. It is not available for Cluster, for Sentinel or with TLS.
+- Sentinel mode has a **Role** select: Master (default, no `role` key), Replica (`"role": "slave"`), and Replica with master fallback (`"role": "slave-master"`). The role applies to all nodes of the config. By default, a replica rejects writes, so use a second config with Master for writers.
 - Unix socket transport saves the options as `{path, username?, password?, db?}`. When you select TCP again, the editor removes the saved `path`, because ioredis gives `path` precedence over `host` and `port`.
 - The Unix socket transport needs no change to the runtime or to the saved-flow schema. ioredis accepts `{path: "..."}` in `new Redis(options)`.
 - `cleanKnownSingleKeys` in `resources/redis-editor.js` also removes `path` and `family`. A transport switch then leaves no old key.

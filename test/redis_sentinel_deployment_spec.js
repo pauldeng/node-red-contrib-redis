@@ -17,7 +17,7 @@ const {
   runSequence,
   statusOf,
 } = require("./helpers/topology");
-const { catchNode, debug, inject } = require("./helpers/flows");
+const { catchNode, debug, flow, inject } = require("./helpers/flows");
 
 // The same spec runs against the Valkey Sentinel deployment (valkey-sentinel-auth).
 const describeSentinel = ["sentinel-auth", "valkey-sentinel-auth"].includes(
@@ -251,6 +251,39 @@ describeSentinel("Redis Sentinel auth deployment", () => {
       );
     }
   );
+
+  it("a Role change to Replica moves the config's nodes to a replica", T, async () => {
+    const name = "t4-sentinel-role";
+    // The same nodes in both deploys: only the config changes.
+    const probe = (id, command, topic, payload) => [
+      inject(`i-${id}`, payload, [`c-${id}`], topic),
+      {
+        id: `c-${id}`,
+        type: "redis-command",
+        server: "config1",
+        command,
+        name: command,
+        topic: "",
+        params: "[]",
+        wires: [[`d-${id}`]],
+      },
+      catchNode(`x-${id}`, [`c-${id}`], [`d-${id}`]),
+      debug(`d-${id}`),
+    ];
+    const nodes = flow(probe("f1-role", "ROLE"), probe("f1-set", "SET", `${P}f1`, "v"));
+    const onMaster = async () =>
+      (await admin.client("list")).split("\n").filter((line) => line.includes(` name=${name} `));
+
+    await nr.deploy([config({ connectionName: name }), ...nodes]);
+    assert.equal((await runOne(nr, { id: "f1-role" })).payload[0], "master");
+    assert.equal((await runOne(nr, { id: "f1-set" })).payload, "OK");
+    assert.equal((await onMaster()).length, 1, "one shared connection on the master");
+
+    await nr.deploy([config({ connectionName: name, role: "slave" }), ...nodes], "nodes");
+    assert.equal((await runOne(nr, { id: "f1-role" })).payload[0], "slave");
+    assert.match((await runOne(nr, { id: "f1-set" })).error?.message ?? "", /READONLY/);
+    assert.deepEqual(await onMaster(), [], "the old master connection is still open");
+  });
 
   it("redis-command reconnects through Sentinel after a failover", T, async () => {
     const key = `${P}failover`;
