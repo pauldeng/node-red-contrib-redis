@@ -1426,12 +1426,16 @@ The connection can go to a standalone Redis server, to Redis Cluster, to an AWS 
 ### Details
 
 : Name (string) : A label for this connection. The editor and the palette show it.
-: Redis Mode (string) : Selects the connection shape that the **Connection** tab makes. **Single** connects with `new Redis(options)`. **Cluster** connects with `new Redis.Cluster(startupNodes)`. **Sentinel** connects with `new Redis(options)` and uses ioredis Sentinel discovery.
+: Redis Mode (string) : Selects the connection type. **Single** is one server. **Cluster** is a Redis Cluster. **Sentinel** asks Sentinel servers for the server of the selected role. The **Connection** tab shows the fields for the mode.
 : Connection (string) : Shows the common fields and updates the saved connection options to match them. The fields for each mode are in the list below.
-: ConnString (JSON | env) : Advanced connection options for ioredis. The **JSON** editor stores the exact value that the node uses at run time. In Single and Sentinel modes, the value is an object. In Cluster mode, the value is an array of startup-node objects.
+: ConnString (JSON | env) : The connection options as JSON. For most flows, use the **Connection** tab. The node passes the value to ioredis. In Single and Sentinel modes, the value is an object. In Cluster mode, it is an array of startup nodes. Select **Environment variable** to read the options from an environment variable of Node-RED. Put a password in the JSON, not in a URL.
 : Test connection (button) : Runs a complete temporary connection cycle with the current form values. See **Test connection** below.
 
 The default Single connection is `{"host":"127.0.0.1","port":6379}`. The **ConnString** options go to [ioredis](https://github.com/redis/ioredis).
+
+#### Reply format
+
+The node uses RESP3 with the legacy reply format. A `ZRANGE ... WITHSCORES` reply is a flat list: `["a","1","b","2"]`. Most flows need no change. In Single and Sentinel mode, add `"replyMapping": "resp3"` to the options to get nested replies. Do not set `protocol` to 2 with it. Then the same reply is `[["a",1],["b",2]]`. After you change it, check each flow that reads such a reply. Cluster mode has no such option.
 
 Connection tab fields:
 
@@ -1510,7 +1514,7 @@ In this example, use `{"path": "/run/redis/redis.sock"}` in the node. Both servi
 
 Use this mode for [Redis Cluster](https://redis.io/docs/management/scaling/). The saved options must be a JSON array of startup nodes: `[{"host":"node1","port":6379},{"host":"node2","port":6380}]`.
 
-The node also applies the `username`, `password`, and `tls` values of the startup nodes to the ioredis `redisOptions`. Because of this, the cluster nodes that ioredis discovers authenticate in the same way as the startup nodes.
+List one or more startup nodes. The client asks them for the full node list. The first startup node with a username, a password, or a `tls` key gives the defaults for the discovered nodes. Put all login and TLS settings on that node.
 
 #### AWS cluster endpoints
 
@@ -1533,9 +1537,9 @@ By default, a replica rejects writes with `READONLY`. Use a replica role only fo
 
 #### Maintenance notifications
 
-ioredis 6.1 pauses writes during a server maintenance handoff. With `"enableOfflineQueue": false`, this pause rejects writes while the client is ready.
+Some servers (for example Redis Cloud) tell the client before a planned move. ioredis 6.1 and later then pauses all commands for a short time. With `"enableOfflineQueue": false`, a new command fails during the pause.
 
-If the options set `"enableOfflineQueue": false` and hold no `maintNotifications` value, this node sets `"maintNotifications": "disabled"`. To use maintenance notifications, set the value yourself (for example `"auto"`).
+If the options set `"enableOfflineQueue": false` and have no `maintNotifications` value, this node sets `"maintNotifications": "disabled"`. To keep the feature, set `"maintNotifications": "auto"` in the options. It needs RESP3 and does not apply to Cluster.
 
 #### Examples of ConnString
 
@@ -1785,7 +1789,7 @@ Inputs that use a blocking command (`BLPOP`, `BRPOP`, `BZPOPMIN`, `BZPOPMAX`, `X
 
 ### Outputs
 
-: topic (string) : The Redis key or channel that the value came from.
+: topic (string) : The Redis key or channel that the value came from. `XREADGROUP` does not set `topic`. Use `stream`.
 : payload (string | number | object | array) : The received value. If **Parse payload from JSON Object** is on, the node parses it as JSON. If it is off, the payload is the raw string.
 : pattern (string) : `PSUBSCRIBE` only. The glob pattern that matched the received channel.
 : stream (string) : `XREADGROUP` only. The stream key that the entry came from.
@@ -1799,9 +1803,9 @@ Inputs that use a blocking command (`BLPOP`, `BRPOP`, `BZPOPMIN`, `BZPOPMAX`, `X
 : Method (string) : The Redis command that receives the data.
 : Group (string) : `XREADGROUP` only. The name of the consumer group. The group must exist on the stream. Create it with `XGROUP CREATE`.
 : Consumer (string) : `XREADGROUP` only. A unique name for this consumer in the group. Nodes in the same group with different consumer names share the stream workload.
-: Timeout (seconds) : `BLPOP`, `BRPOP`, `BZPOPMIN`, and `BZPOPMAX` only. This value sets how long the command blocks and waits for data. The value `0` blocks without a limit. An empty field means `0`. A fraction such as `0.5` is valid. Pub/sub and stream commands ignore this setting.
-: Drain (string) : `BLPOP`, `BRPOP`, `BZPOPMIN`, and `BZPOPMAX` only. **One item per call** (default) uses one blocking command for each item. **In batches** sends the item that the blocking command returned at once. See the batch drain notes below.
-: Batch size (2 to 1000) : Batch drain only. This value sets the maximum number of items for each batch. This count includes the item that the blocking command returned.
+: Timeout (seconds) : `BLPOP`, `BRPOP`, `BZPOPMIN`, and `BZPOPMAX` only. How long Redis waits for an item. When the time ends, the node sends no message and waits again. The value `0` or an empty field waits with no time limit. For example, `0.5` waits half a second each time. Pub/sub and stream commands ignore this setting.
+: Drain (string) : `BLPOP`, `BRPOP`, `BZPOPMIN`, and `BZPOPMAX` only. How many items the node takes at one time. **One item per call** (default) takes one item, sends it, and waits again. **In batches** takes the first item, sends it, and then takes more items from the same key in one call. The node sends one message for each item. Batch mode is faster for a busy queue. See the batch drain notes below for the risk of lost items.
+: Batch size (2 to 1000) : Batch drain only. The most items for one batch, including the first item. Leave it empty to use 100. For example, `100` sends up to 100 messages for each wait.
 : Parse payload from JSON Object (boolean) : If on, the node calls `JSON.parse()` on the received string. If the parse fails, the node sends the raw string unchanged.
 
 A negative or non-numeric **Timeout** shows the status *invalid timeout*, and the node does not start. A **Batch size** that is not a whole number from 2 to 1000 shows the status *invalid batch size*, and the node does not start.
@@ -1885,9 +1889,10 @@ Reads new messages from a Redis Stream through a consumer group. Each message go
 
 If the consumer group does not exist, the node logs a warning and tries again automatically with limited backoff. Create the group with `XGROUP CREATE` first.
 
-- **Topic format:** `<stream-key>:>`. The last `:` separates the stream key from the start ID. Because of this, the stream key can contain colons (for example `app:events:log:>`).
-- Use `>` as the ID to receive only messages that Redis did not deliver. For any other ID (for example `0`), the node first replays the pending entries of this consumer after that ID, 100 at a time. Then it continues with `>`.
-- After you process an entry, send `XACK` for it. If you do not, the next deploy replays it.
+- **Topic format:** `<stream-key>:<start-ID>`. The last `:` separates the stream key from the start ID. The stream key can contain colons (for example `app:events:log:>`).
+- Use `>` for entries that the group has never received, for example `mystream:>`. Redis does not deliver an unacknowledged entry again to this node.
+- To replay unacknowledged entries when the node starts, use `0`, for example `mystream:0`. The node first sends the pending entries of the same group and consumer, 100 at a time. Then it reads new entries.
+- After you process an entry, use a *redis-command* node. Set **Command** to `XACK`, **Topic / Key** to `mystream`, and `msg.payload` to `["workers", msg.messageId]`. If you do not send `XACK`, the entry stays pending. With ID `0`, the next deploy sends it again.
 - The node reads with `COUNT 100`.
 - **Group:** the name of the consumer group. The group must exist before the node starts.
 - **Consumer:** the name of this consumer in the group.
@@ -1988,7 +1993,7 @@ The node waits for the write to finish. The message completes only after Redis a
 : Server (config node) : The *redis-config* node that defines the connection.
 : Topic (string) : The Redis key or channel to write to. `msg.topic` can override it for each message.
 : Method (string) : The Redis write command to run.
-: Serialize payload to JSON Object (boolean) : If on, the node passes `msg.payload` through `JSON.stringify()` before it writes the value. This applies to list and pub/sub commands. If off, the node writes the raw value as it is.
+: Serialize payload to JSON Object (boolean) : Select it to write an object or array as JSON text. If on, the node uses `JSON.stringify()` on `msg.payload` for list and pub/sub commands. It also uses it on the member of a `ZADD` payload with a `score` and a `member`. If off, the node writes the raw value, but a `ZADD` member becomes text with `String()`. An object then becomes `[object Object]`. A `ZADD` array payload and `XADD` do not use this setting.
 
 ### Methods
 
@@ -2165,12 +2170,12 @@ Use this node for operations that the *redis-in* and *redis-out* nodes do not co
 : Server (config node) : The *redis-config* node that defines the connection.
 : Topic / Key (string) : The primary Redis key of the command. The node passes it as the first positional argument. Leave it empty for commands that have no key (for example `DBSIZE`, `INFO`, `PING`).
 : Command (string) : The Redis command to run. Type any command name or select one from the suggestion list. The node also accepts commands that are not in the list.
-: Params (JSON) : Static arguments. The node uses them only if `msg.payload` is `undefined`, `null`, or absent. See the argument rules below.
-: Block Commands (boolean) : If you select this option, this node gets its own dedicated Redis connection. It does not use the common shared connection. This setting is necessary for commands that hold the connection open. See the list below.
+: Params (JSON) : Extra arguments for the command, after the key. Write a JSON array for many arguments, such as `[60]` for `EXPIRE`. For one text argument, enter a JSON string such as `"hello"`. For one number, enter the number. The node uses Params only if `msg.payload` is `undefined`, `null`, or absent. See the argument rules below.
+: Block Commands (boolean) : Select it if the command waits for data, for example `BLPOP`. The node then uses its own connection. Other nodes do not wait for it. If you do not select it, the node uses the shared connection of the config node. A waiting command then delays the other nodes on that connection. See the list below.
 
 The suggestion list of **Command** has core commands, the Array and Vector Set data types, and bundled modules. The modules are JSON, Bloom, Cuckoo, Count-Min Sketch, Top-K, t-digest, and Time Series.
 
-Commands that need **Block Commands** are `BLPOP`, `BRPOP`, `BLMOVE`, `BLMOVEM`, `BZPOPMIN`, `BZPOPMAX`, `BLMPOP`, and `BZMOVE`. The node disconnects this dedicated connection by force at shutdown. Because of this, a block without a limit cannot delay a redeploy.
+Commands that need **Block Commands** are `BLPOP`, `BRPOP`, `BRPOPLPUSH`, `BLMOVE`, `BLMOVEM`, `BZPOPMIN`, `BZPOPMAX`, `BLMPOP`, `BZMPOP`, `BZMOVE`, and `XREAD` or `XREADGROUP` with `BLOCK`. The node disconnects this connection by force at shutdown. Then a wait without a limit cannot delay a redeploy.
 
 #### SELECT
 
@@ -2506,11 +2511,11 @@ The node rejects a plain object.
 : Server (config node) : The *redis-config* node that defines the connection.
 : Mode (string) : **Script** runs the Lua body in the editor. **Function** uses the editor text as the source of a Redis Functions *library*. See the Function mode notes below.
 : Read-only (boolean) : Uses the read-only command variant (`EVAL_RO` or `EVALSHA_RO` in Script mode, and `FCALL_RO` in Function mode). Register read-only functions with the `no-writes` flag.
-: Function (string) : Function mode only (necessary). The name of the registered function to call. See the Function mode notes below.
-: Stored Script (boolean) : If on, the node loads the script into Redis with `SCRIPT LOAD` the first time that the node deploys. Later calls use `EVALSHA` with the SHA-1 hash of the script. They do not send the full script text each time. This reduces network traffic for large scripts or scripts that the node calls often.
+: Function (string) : Function mode only (necessary). The name of the registered function to call. For `redis.register_function('myfunc', ...)`, type `myfunc`. See the Function mode notes below.
+: Stored Script (boolean) : Select it for a long script that runs often. The node tries `SCRIPT LOAD` when the client becomes ready, at each connect and reconnect. It calls `EVALSHA` (`EVALSHA_RO` if Read-only is on) with the short hash. On `NOSCRIPT`, it retries that call with the matching `EVAL` command.
 : Keys (number) : The number of elements at the start of `msg.payload` that are Redis key names. They become `KEYS[n]` in the script. The other elements become `ARGV[n]`. If the script uses no keys, set Keys to `0`.
 : Lua Script (string) : The Lua code to run. The full Lua environment of Redis is available. The `redis.call()` method raises an error on failure. The `redis.pcall()` method returns the error as a table.
-: Block Commands (boolean) : Forces a dedicated connection for this node. Without it, the node uses the shared pool. If the script can hold the connection for a long time, select this option.
+: Block Commands (boolean) : Select it to give this node its own connection. Without it, the node uses the shared connection of the config node, and a long script delays the other nodes on it. A long script still blocks the Redis server.
 
 #### Function mode notes
 
@@ -2649,7 +2654,7 @@ Caution: If other nodes use this client, do not run blocking commands (for examp
 Notes:
 
 - The node puts the client in context when the node deploys. It removes the client when the flow stops.
-- The client holds the Redis passwords. Because of this, the node does not store it in a `localfilesystem` context store.
+- The client holds the Redis passwords. The node never stores it in a `localfilesystem` context store.
 - The node selects the store in the same way as Node-RED does. It uses the default store, or the store that a `#:(store)::` prefix in the topic names.
 - If the default store is file-backed, the node uses the first built-in store of type `memory`.
 - If there is no memory store, the node shows a red status and does not store the client. This also occurs if the topic prefix names a file-backed store.

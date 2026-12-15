@@ -16,7 +16,7 @@ Key implementation points:
 - The runtime verifies an env-string value. Then it parses the value as JSON if it can.
 - In cluster mode, the runtime calls `new Redis.Cluster(options)`.
 - The runtime treats a parsed option array as a list of Redis Cluster startup nodes. This applies also when the saved mode flag of the UI is old, from a JSON single-node configuration.
-- The runtime also passes the `username` and `password` values of a cluster startup node as ioredis `redisOptions`. Discovered cluster nodes then authenticate correctly.
+- The runtime takes `username`, `password`, and `tls` from the first cluster startup node with a username, a password, or a `tls` key. It passes them as ioredis `redisOptions`, so discovered cluster nodes use them. A node with `tls: false` also qualifies. Put all login and TLS settings on that node. A startup node keeps its own values.
 - `dnsLookupStrategy: "identity"` on a cluster startup node enables identity DNS lookup and TLS. Use it for AWS MemoryDB and ElastiCache configuration endpoints.
 - The Test connection button in the editor posts the current form values to an admin endpoint of the runtime. The endpoint creates a temporary client, connects, runs `PING` and expects `PONG`. Then it disconnects with `QUIT`. It does not add the client to the shared connection pool.
 - The Test connection route sends only an allowlisted diagnostic: `success`, `code`, a fixed `message`, `response` (`"PONG"`), `roleVerified` (Sentinel), `durationMs` and `events` (names and times). It does not send the options, the error text or a stack. Its log line names the options source as `[env]` or `inline JSON`.
@@ -93,7 +93,7 @@ Drain mode (blocking pops only):
 - The follow-up call needs ACL permission for `LPOP`, `RPOP`, `ZPOPMIN` and `ZPOPMAX`. `LPOP` and `RPOP` with a count need Redis 6.2 or later. Valkey supports them.
 - If a follow-up call fails, the node logs `redis-in <command> follow-up <POP> error, retrying` and keeps the retry status. The node resets the status only after a follow-up call succeeds. An idle timeout does not reset it.
 - `LPOP` and `RPOP` with a count reply with an array, or `null` for an empty list.
-- `ZPOPMIN` and `ZPOPMAX` with a count reply with `[]` when the set is empty. Under legacy mapping, the reply is a flat `[member, score, ...]` array. Under `replyMapping: "resp3"`, the reply is a nested `[[member, score], ...]` array. The node accepts both (ioredis 6.1.1).
+- `ZPOPMIN` and `ZPOPMAX` with a count reply with `[]` when the set is empty. Under legacy mapping, the reply is a flat `[member, score, ...]` array. Under `replyMapping: "resp3"`, the reply is a nested `[[member, score], ...]` array. The node accepts both (ioredis 6.1.1 and later).
 - The batch is out of Redis before the node sends it. If the process crashes, if the node closes or if a follow-up reply is lost, the popped items are lost. In `single` mode, the risk is one item.
 - After a reconnect, ioredis can send an unanswered pop again. A lost reply can then lose its items without a warning.
 - An invalid `batchsize` is a configuration error (`node.error`, red `invalid batch size` status, no connection).
@@ -201,7 +201,7 @@ The field accepts any command name, also a name that the datalist does not sugge
 
 The node sends them with the same generic `client.call(command, ...)` dispatch. `redis_command_datalist_spec.js` runs a full-coverage check against `COMMAND LIST` of a live Redis 8.10. The datalist suggests each supported command, or the exclusion list contains it. The datalist suggests no unsupported command. The array is in `../resources/redis-editor.js`. A Playwright test checks that the editor renders exactly that array.
 
-Redis 8.10 adds a seventh element to each **SLOWLOG GET** entry. This element is the total argument count of the original command. Redis can truncate the argument array in the fourth element, so the new count can be larger than that array. `redis-command` passes the server reply through without a change. Older Redis versions return their native six-element entries.
+Redis 8.10 adds a seventh element to each **SLOWLOG GET** entry. This element is the total argument count of the original command. Redis can truncate the argument array in the fourth element, so the new count can be larger than that array. Redis 8.12 adds an eighth element. `redis-command` passes the server reply through without a change. Redis 4.0 through versions before 8.10 return six elements.
 
 Use this node for:
 
@@ -268,6 +268,10 @@ Behavior:
 - The node stores the client in the `flow` context or the `global` context, as the configuration sets. The editor offers only these two values. The runtime uses `this.context()[node.location]`. `this.context()` has no `node` accessor.
 - The node clears the stored reference when it closes.
 - The node has the same lifecycle rules as the other nodes, in most cases.
+- The client holds the merged Redis passwords. The node never stores it in a `localfilesystem` context store. It resolves the store as Node-RED does (the default store, or the store in a `#:(store)::` topic prefix).
+- If the Topic has no store prefix, the default store is `localfilesystem`, and a built-in `memory` store exists, the node uses the first memory store. Read the client with `flow.get("<topic>", "<store>")` or `global.get(...)`, as the Context setting says.
+- If there is no memory store, or the Topic prefix names (or resolves to) a `localfilesystem` store, the node shows a red status and stores nothing. Name a memory store in the Topic, or remove the prefix and configure a memory store.
+- A custom store receives the client as it is.
 
 Use cases:
 

@@ -56,13 +56,12 @@ The cases for the stalled-peer deadline and the stalled-QUIT proxy are in `test/
 
 Each CI deployment job runs with `TEST_COVERAGE=1`. It uploads its raw V8 data (`test-results/coverage/<deployment>/raw`, artifact `coverage-raw-<deployment>`).
 
-The `coverage` job needs the whole matrix. If a matrix job fails, GitHub skips the `coverage` job and does not fail it. Each matrix job is a required check, so the merge stays blocked. The job downloads all raw folders into one directory. It runs `c8 report` and `c8 check-coverage` for `redis.js` and `lib/**`. The thresholds in `.github/workflows/ci.yml` are one point below the combined value measured in CI: lines 93, branches 87, functions 94.
+The `coverage` job needs the whole matrix. If a matrix job fails, GitHub skips the `coverage` job and does not fail it. Each matrix job is a required check, so the merge stays blocked. The job downloads all raw folders into one directory. It runs `c8 report` and `c8 check-coverage` for `redis.js` and `lib/**`. The thresholds in `.github/workflows/ci.yml` are lines 93, branches 87, and functions 94.
 
 | Set (redis.js + lib/, merged)                                   | Lines | Branches | Functions |
 | --------------------------------------------------------------- | ----- | -------- | --------- |
-| CI tier (5 deployments)                                         | 94.06 | 88.39    | 95        |
+| CI tier (5 deployments, CI run of `8da890b` on `main`)          | 95.33 | 90.3     | 96.77     |
 | All local deployments (`TEST_COVERAGE=1 npm test`, no MemoryDB) | 96.08 | 89.71    | 96.66     |
-| Before T4, standalone only                                      | 95.13 | 86.81    | 95        |
 
 Uncovered runtime lines (all local deployments merged, 2026-12-11). Each entry has an accepted reason. Each entry names the code. The table has no line numbers, because they become old.
 
@@ -80,10 +79,10 @@ Uncovered runtime lines (all local deployments merged, 2026-12-11). Each entry h
 
 Test time for each deployment (2026-12-11):
 
-- **Local `npm test`:** single-noauth, single-auth, valkey-noauth and valkey-auth take approximately 31 to 32 s each. sentinel-auth and valkey-sentinel-auth take 15 s. cluster-auth and valkey-cluster-auth take 3 to 4 s. single-unix takes 1.6 s. The total is 209 s with the Docker startup. Before T4, each standalone deployment took approximately 40 s.
-- **CI tier (`npm run test:ci`):** single-noauth and valkey-noauth take approximately 19 to 21 s. sentinel-auth takes 15 s. cluster-auth takes 3.5 s. single-auth takes 2.5 s. The total is 83 s with the Docker startup.
+- **Local `npm test`:** single-noauth, single-auth, valkey-noauth and valkey-auth take about 31 to 32 s each. sentinel-auth and valkey-sentinel-auth take 15 s. cluster-auth and valkey-cluster-auth take 3 to 4 s. single-unix takes 1.6 s. The total is 209 s with the Docker startup. Before the test rework, each standalone deployment took about 40 s.
+- **CI tier (`npm run test:ci`):** single-noauth and valkey-noauth take about 19 to 21 s. sentinel-auth takes 15 s. cluster-auth takes 3.5 s. single-auth takes 2.5 s. The total is 83 s with the Docker startup.
 
-After a change to a test or to the runtime, run `TEST_COVERAGE=1 npm test` again. To check the CI gate, run `TEST_COVERAGE=1 npm run test:ci`. Then merge the raw data of the five CI deployments and run `c8 check-coverage` with the CI thresholds, as the `coverage` job in `.github/workflows/ci.yml` does. On 2026-12-11 the merged CI value was 95.33 % lines, 90.3 % branches and 96.77 % functions. If the CI value does not change, do not change the thresholds.
+After a change to a test or to the runtime, run `TEST_COVERAGE=1 npm test` again. To check the CI gate, run `TEST_COVERAGE=1 npm run test:ci`. Then merge the raw data of the five CI deployments and run `c8 check-coverage` with the CI thresholds, as the `coverage` job in `.github/workflows/ci.yml` does. On the CI run of `8da890b`, the merged value was 95.33 % lines, 90.3 % branches and 96.77 % functions. If the CI value does not change, do not change the thresholds.
 
 ## Main command
 
@@ -181,7 +180,7 @@ The Docker runner sets the good-host variables automatically for local deploymen
 Run this check on your machine before each release. Do not run it in CI.
 
 1. Start a Redis. If it is not `127.0.0.1:6379`, set `REDIS_HOST` and `REDIS_PORT`.
-2. Run `npm run profile`. It starts Node.js with `--expose-gc`. It takes approximately one minute.
+2. Run `npm run profile`. It starts Node.js with `--expose-gc`. It takes about one minute.
 3. Read the report. Each `FLAG` line is a failed threshold. If a flag is set, the exit code is 1.
 
 The script (`scripts/profile.js`) starts real Node-RED children with `--expose-gc`. A Function node in the flow reads `process.memoryUsage()` after a forced GC. The script samples the memory between batches of 1,000 messages. The script uses no timers.
@@ -302,7 +301,7 @@ Helpers:
   - `deploy(flows, type)` deploys one flow set at a time. It ends when Node-RED logs that the flows started and announces the revision that `POST /flows` returned. A log of absent node types fails it at once.
   - `inject(id)` triggers an Inject node. `mark()` returns the current cursor. `waitFor(kind, predicate, { after, ms, sequence })` waits for a record that matches `predicate`. `waitFor` checks the history after the cursor first, then the events. The default cursor is the last successful deploy.
   - `sequence` is a list of predicates of the same kind. They must match in order before `predicate` counts. Example: `waitFor("status", isConnected, { sequence: [isReconnecting] })`.
-  - `/comms` batches records for approximately 50 ms, so a record can arrive after `mark()`, but Node-RED emitted it before. Give each node a unique id in each test. When one node changes state two times, use `sequence`.
+  - `/comms` batches records for about 50 ms, so a record can arrive after `mark()`, but Node-RED emitted it before. Give each node a unique id in each test. When one node changes state two times, use `sequence`.
   - `stop()` ends every active `waitFor()` first. It sends SIGTERM and waits 20 s. It throws an error if it needed SIGKILL, because a killed process writes no coverage.
   - The harness replaced `node-red-node-test-helper`, which is no longer a dependency.
 - `test/helpers/flows.js` — the flow builders for the harness. `flow()` puts nodes on a tab with x and y. The file also has `debug`, `inject`, `catchNode`, `complete` and `check`. `check` asserts inside the flow, because the Debug node encodes values again.
@@ -327,19 +326,7 @@ After the Playwright run, run `npm run test:playwright:coverage`. Each Playwrigh
 
 A self-check, `test/playwright/check-editor-coverage.test.js`, covers these failures and runs first. CI runs both steps in the editor job.
 
-The last result is 94.8 % lines. The 423-line `COMMANDS` array is part of the total. These ranges are not covered:
-
-- **Lines 29-30, 44:** the split of the primary password for Sentinel and non-object options. No test reaches these branches.
-- **Lines 62-67:** the merge of `password` and `sentinelPassword` into Sentinel options. The tests cover the array, AWS and single-password paths.
-- **Lines 48-49:** the guard branch for empty secrets. The editor has no trigger for this branch.
-- **Lines 81-82:** invalid JSON in `parseSecrets`. The editor has no trigger for this branch.
-- **Lines 87-88:** the empty-value fallback of `asNumber`. The editor has no trigger for this fallback.
-- **Lines 110-115:** the plain `host:port` parse. The tests use the bracketed IPv6 form.
-- **Lines 123-130:** the `formatEndpoint` branches. The AWS step does not reach these branches.
-- **Lines 135-136:** the array guard of `cleanKnownSingleKeys`. The AWS step does not reach this guard.
-- **Lines 176-177:** the copy of extra option keys in `cleanKnownSentinelKeys`. No test reaches this copy.
-- **Lines 639-640:** the change back to Script mode with an unchanged Function template. No test reaches this change.
-- **Lines 705-706:** the `module.exports` guard. It runs in Node.js, not in the browser.
+The last result is 96.5 % lines (19 page runs, local run, 2026-12-16). The `COMMANDS` array is part of the total. `npm run test:playwright:coverage` prints the line numbers that no test reaches. The editor has no trigger for some guard branches, and the `module.exports` guard runs only in Node.js.
 
 ## How the tests work
 

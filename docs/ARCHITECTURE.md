@@ -155,7 +155,7 @@ This node has an integration with the editor library. It has dedicated regressio
 
 `redis-instance` stores the Redis client in the flow context or the global context. Function nodes can then reuse the client. The runtime uses `this.context()[node.location]`, so `location` must be `flow` or `global`. The editor offers only these two values. `this.context()` has no `node` accessor, so a `node` value throws an error. The runtime catches the error and logs a warning with `node.warn`.
 
-The runtime does not store the client.
+The runtime does not store the client in a `localfilesystem` context store. See the context store rule in NODE_GUIDE.md.
 
 ## Editor and runtime coupling
 

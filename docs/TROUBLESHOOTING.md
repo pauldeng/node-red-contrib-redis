@@ -144,6 +144,20 @@ The Test connection route of `redis-config` and its log line contain only a fixe
 
 The operator enables the second output, and it applies to every client. Keep both off in shared environments.
 
+## Node status text
+
+| Status text                                  | Cause                                                                                   | Fix                                                                                                        |
+| -------------------------------------------- | --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `invalid topic`                              | `redis-in` `xreadgroup`: the stream key or the ID in the Topic is missing               | Write both parts, for example `mystream:>`.                                                                |
+| `invalid timeout`                            | `redis-in` with a blocking pop: Timeout is negative or not a finite number              | Use `0` or a positive number.                                                                              |
+| `invalid batch size`                         | `redis-in` in batch mode: Batch size is not a whole number from 2 to 1000               | Use a whole number from 2 to 1000.                                                                         |
+| `retrying`                                   | A blocking read or the follow-up pop of a batch failed. The node waits and tries again. | Read the warning in the Debug sidebar. Check the server and the ACL permissions.                           |
+| `subscribe failed`                           | The `SUBSCRIBE` or `PSUBSCRIBE` call failed                                             | Read the error. It can point to the ACL permissions or the connection.                                     |
+| `connect failed`                             | The first connection of a `redis-in` subscription failed for good                       | Check the host, port, login, and TLS of the config node. Use **Test connection**.                          |
+| `context store refused`                      | `redis-instance` resolved to a `localfilesystem` store                                  | Name a memory store in the Topic. Or remove the store prefix and add a `memory` store to `contextStorage`. |
+| `script not loaded`, `library not loaded`    | `SCRIPT LOAD` or `FUNCTION LOAD` failed                                                 | Read the error in the Debug sidebar.                                                                       |
+| `no library source`, `missing function name` | `redis-lua-script` in Function mode has no library source or no **Function** name       | Add the library source or the **Function** name.                                                           |
+
 ## Where To Look Next
 
 - **Runtime and editor behavior:** `docs/NODE_GUIDE.md`

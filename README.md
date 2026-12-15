@@ -30,13 +30,13 @@ npm install @pauldeng/node-red-contrib-redis
 
 ## Compatibility
 
-| Package               | Supported                                                                                  |
-| --------------------- | ------------------------------------------------------------------------------------------ |
-| Node.js               | >= 24                                                                                      |
-| Node-RED              | >= 5.0.0                                                                                   |
-| Redis client          | ioredis 6.x (RESP3, legacy reply mapping)                                                  |
-| Redis / Valkey server | Redis and Valkey, each tested at their current `latest` release, no pinned minimum version |
-| Deployments tested    | Standalone, ACL auth, Cluster, Sentinel, Unix socket, AWS MemoryDB opt-in                  |
+| Package               | Supported                                                                      |
+| --------------------- | ------------------------------------------------------------------------------ |
+| Node.js               | >= 24                                                                          |
+| Node-RED              | >= 5.0.0                                                                       |
+| Redis client          | ioredis 6.x (RESP3, legacy reply mapping)                                      |
+| Redis / Valkey server | Redis 8.12.2 and Valkey 9.2.2 (the test image tags), no pinned minimum version |
+| Deployments tested    | Standalone, ACL auth, Cluster, Sentinel, Unix socket, AWS MemoryDB opt-in      |
 
 ## Upgrade
 
@@ -47,8 +47,8 @@ the 3.0.x line.
 
 ## Quickstart
 
-1. Add a **redis-config** node. Select the connection shape: **Single**, **Cluster**,
-   **Sentinel**, or **ConnString** from an environment variable.
+1. Add a **redis-config** node. Select the Redis mode: **Single**, **Cluster**, or
+   **Sentinel**. Or read the options from an environment variable.
 2. Before you deploy, click **Test connection**. In JSON mode, Node-RED stores the password in
    encrypted credentials. In environment-variable mode, the secrets stay in the environment.
 3. Add one of the runtime nodes:
@@ -116,9 +116,9 @@ exported flow.
 
 ### Redis Cluster
 
-Cluster mode accepts an array of startup nodes. The node also applies the username and
-password of the startup nodes to the ioredis `redisOptions`. Because of this, the cluster nodes
-that ioredis discovers also authenticate.
+Cluster mode accepts an array of startup nodes. The first startup node with a username, a
+password, or a `tls` key gives the defaults for the discovered nodes. The node applies them to
+the ioredis `redisOptions`. Put all login and TLS settings on that node.
 
 ```json
 [
@@ -186,7 +186,7 @@ of these types:
 export NODE_RED_REDIS_OPTIONS='{"host":"127.0.0.1","port":6379}'
 ```
 
-Environment-variable mode is good for deployments. The secrets stay out of `flows.json` and out
+Use environment-variable mode for deployments. The secrets stay out of `flows.json` and out
 of exported flow snippets.
 
 For passwords, use JSON object options or encrypted credentials. Do not put a password in a

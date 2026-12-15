@@ -3,6 +3,59 @@
 This file documents all notable changes to this project. This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.1.0] - 2026-12-16
+
+No breaking changes.
+
+### Added
+
+- **Sentinel Role select.** The Sentinel form has a **Role** select with **Master** (default),
+  **Replica**, and **Replica with master fallback** (`role: "slave-master"`). A config without
+  a role key still connects to the master.
+- Field hints and clearer labels in the editor: **Master name**, **Sentinel authentication**,
+  **Timeout (s)**, **Topic** hints for each **Method**, **Batch size**, the **redis-instance**
+  **Topic**, and the **Lua** **Keys** field.
+- Theme colors for the dark themes of the editor.
+- Help for hard options: the reply format (RESP3 and `replyMapping`), `XREADGROUP` Topic IDs
+  and pending replay, **Timeout**, **Drain** and **Batch size**, **Params**, **Block Commands**,
+  **Stored Script**, **Function**, **Serialize payload**, and maintenance notifications.
+- A status text table in `docs/TROUBLESHOOTING.md`.
+
+### Changes
+
+- `ioredis` is now 6.2.0.
+- **Sentinel editor.** A Sentinel config that you open in 4.1.0 shows one shared Sentinel
+  authentication group (username, password, TLS) in place of the fields for each endpoint. If
+  you switch a config into Sentinel, the editor drops the old host, port, path, and
+  authentication of the other mode. An endpoint `password` key is removed, because ioredis does
+  not read it.
+- The Sentinel editor keeps the saved options that it does not show (for example
+  `username`, `tls`, and the `family` of an endpoint). It writes only the keys that it shows.
+- **Test connection** accepts a master or a replica when the role is `slave-master`.
+
+### Fixed
+
+- Adding or removing a row in a list field updates the JSON at once. Before, **Done** right
+  after a removal kept the row.
+- Cluster rows keep their own saved options.
+- **Test connection** rejects malformed or empty JSON.
+- The **Test connection** result clears on any change in the form, and the editor ignores a
+  reply to an older test.
+- Help text:
+  - `redis-in` `XREADGROUP`: an unacknowledged entry is replayed on the next deploy only if the
+    Topic ID is not `>`. With `>`, Redis does not deliver an unacknowledged entry again to the
+    node. The help now says so. `XREADGROUP` does not set `msg.topic`.
+  - The **Drain** sentence of `redis-in` was broken.
+  - **Stored Script** tries `SCRIPT LOAD` at each connect and reconnect. On `NOSCRIPT`, a call
+    retries with the matching `EVAL` command.
+  - **Block Commands** gives the node its own client. Without it, the nodes share the client of
+    the config node, not a pool. The list of blocking commands now has `BRPOPLPUSH`, `BZMPOP`,
+    and `XREAD` or `XREADGROUP` with `BLOCK`.
+  - A Cluster config takes `username`, `password`, and `tls` from the first startup node with a
+    username, a password, or a `tls` key. Put all login and TLS settings on that node.
+  - Docs: the `redis-instance` context store rule, the tested Redis and Valkey versions, the
+    `SLOWLOG GET` element count, and the coverage numbers.
+
 ## [4.0.0] - 2026-12-11
 
 ### Breaking changes
