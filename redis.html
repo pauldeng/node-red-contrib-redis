@@ -12,10 +12,6 @@
   #redis-config-tab-connection,
   #redis-config-tab-options {
     box-sizing: border-box;
-    /* A tall form grows past the tray height; the Test row stays below it. */
-    min-height: max(380px, 100%);
-    padding-bottom: 58px;
-    position: relative;
   }
   .redis-config-mode-section,
   .redis-config-provider-section {
@@ -149,22 +145,30 @@
     border: 1px solid var(--red-ui-form-input-border-color);
     border-radius: 4px;
   }
+  /* Directly under the last field; the result uses the full width below the button. */
   .redis-config-test-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    justify-content: flex-end;
-    gap: 10px;
-    position: absolute;
-    right: 0;
-    bottom: 0;
-    left: 0;
-    margin: 0;
-    padding-left: 0;
+    gap: 6px 10px;
+    margin-top: 12px;
   }
   .redis-config-test-message {
-    flex: 1;
+    flex: 1 1 100%;
     color: var(--red-ui-secondary-text-color);
-    text-align: right;
+    overflow-wrap: anywhere;
+  }
+  .redis-config-connstring-hint {
+    margin-bottom: 10px;
+    color: var(--red-ui-secondary-text-color);
+    font-size: 12px;
+    line-height: 1.4em;
+  }
+  .redis-field-hint {
+    margin: -6px 0 10px 104px;
+    color: var(--red-ui-secondary-text-color);
+    font-size: 12px;
+    line-height: 1.4em;
   }
   .redis-config-test-message.redis-config-success {
     color: var(--red-ui-text-color-success);
@@ -174,7 +178,6 @@
   }
   .redis-config-test-button {
     flex: 0 0 auto;
-    order: 2;
   }
   .redis-config-raw-help {
     margin-left: 104px;
@@ -224,6 +227,9 @@
       var optionsEditor = null;
       var singleTcpFamily;
       var formMode;
+      // Each Test takes a number. A change in the dialog clears the result and takes a new
+      // number, so the reply of an older Test does not show.
+      var testRequest = 0;
       var lastEnvOptions =
         this.optionsType === "env" ? $("#node-config-input-options").val() || "" : "";
       // Node-RED sets autocomplete="off" on dialog inputs. Browsers ignore it for passwords.
@@ -240,6 +246,7 @@
       var redisConfigTabs = RED.tabs.create({
         id: "node-config-redis-tabs",
         onchange: function (tab) {
+          clearTestResult();
           $("#node-config-redis-tabs-content").children().hide();
           $("#" + tab.id).show();
           resizeConfigLayout();
@@ -603,6 +610,7 @@
           ""
         );
         $("#redis-config-sentinel-tls").prop("checked", false);
+        $("#redis-config-sentinel-master").val("mymaster");
         $("#redis-config-sentinel-role").val("master");
         $("#redis-config-sentinel-section input, #redis-config-sentinel-role").removeData("edited");
         setListItems("#redis-config-sentinel-nodes", [], 26379);
@@ -794,7 +802,10 @@
         }
         var jsonStr = prettyOptions(value);
         $("#node-config-input-options").val(jsonStr);
-        setEditorValue(jsonStr);
+        // No write of the same text: the editor change event clears the Test result.
+        if (!optionsEditor || optionsEditor.getValue() !== jsonStr) {
+          setEditorValue(jsonStr);
+        }
       }
 
       function syncEditorToForm() {
@@ -839,7 +850,9 @@
           var value = JSON.parse(optionsEditor.getValue() || "{}");
           var pretty = prettyOptions(value);
           $("#node-config-input-options").val(pretty);
-          setEditorValue(pretty);
+          if (optionsEditor.getValue() !== pretty) {
+            setEditorValue(pretty);
+          }
           syncEditorToForm();
         } catch (err) {
           message.text("Invalid JSON").addClass("redis-config-error");
@@ -893,11 +906,18 @@
           .join("\n");
       }
 
+      function clearTestResult() {
+        testRequest += 1;
+        setTestMessage(".redis-config-test-message", "", "");
+      }
+
       function runConnectionTest(target) {
         var payload = buildConnectionTestPayload(target);
         if (!payload) {
           return;
         }
+        testRequest += 1;
+        var request = testRequest;
         setTestMessage(target, "", "Testing...");
         $.ajax({
           url: "redis-config/test",
@@ -906,6 +926,9 @@
           contentType: "application/json; charset=utf-8",
           dataType: "json",
           success: function (result) {
+            if (request !== testRequest) {
+              return;
+            }
             var message =
               (result.message || "Connection test passed") + " (" + result.durationMs + "ms)";
             if (result.roleVerified === false) {
@@ -914,6 +937,9 @@
             setTestMessage(target, "success", message, formatTestEvents(result.events));
           },
           error: function (jqXHR, _textStatus, errorThrown) {
+            if (request !== testRequest) {
+              return;
+            }
             var result = jqXHR.responseJSON || {};
             var message = result.message || errorThrown || "Connection test failed";
             setTestMessage(target, "error", message, formatTestEvents(result.events));
@@ -986,6 +1012,26 @@
         syncConnectionToEditor
       );
       $("#redis-config-single-path").on("change input keyup", updateSinglePathValidation);
+      $("#redis-config-connection-tab").on("input change", "input, select", clearTestResult);
+      $("#node-config-input-name").on("input change", clearTestResult);
+      // The scope of the config node (footer) can change which environment variable applies.
+      $(document)
+        .off("change.redisConfigTest")
+        .on("change.redisConfigTest", "#red-ui-editor-config-scope", clearTestResult);
+      $("#redis-config-connection-tab").on(
+        "click",
+        ".red-ui-editableList-addButton",
+        clearTestResult
+      );
+      $("#redis-config-connection-tab").on(
+        "click",
+        ".red-ui-editableList-item-remove",
+        clearTestResult
+      );
+      $("#redis-config-options-raw, #redis-config-options-type").on(
+        "input change",
+        clearTestResult
+      );
       $("#redis-config-options-type").on("change", function () {
         if ($("#node-config-input-optionsType").val() === "env") {
           lastEnvOptions = $("#redis-config-options-raw").val();
@@ -1012,6 +1058,7 @@
           // Non-JSON content (e.g. AWS dnsLookup appended) - keep existing hidden field value
         }
         $("#redis-config-options-editor-message").text("").removeClass("redis-config-error");
+        clearTestResult();
       });
       optionsEditor.on("blur", syncEditorToForm);
       $(".redis-config-test-button").on("click", function (evt) {
@@ -1026,6 +1073,7 @@
       optionsEditor.resize();
     },
     oneditsave: function () {
+      $(document).off("change.redisConfigTest");
       var type = $("#redis-config-options-type").val() || "json";
       $("#node-config-input-optionsType").val(type);
       if (type === "json" && this.redisConfigOptionsEditor) {
@@ -1072,7 +1120,11 @@
       this.redisConfigResizeLayout = null;
       this.redisConfigTabs = null;
     },
+    oneditdelete: function () {
+      $(document).off("change.redisConfigTest");
+    },
     oneditcancel: function () {
+      $(document).off("change.redisConfigTest");
       if (this.redisConfigOptionsEditor) {
         this.redisConfigOptionsEditor.destroy();
         this.redisConfigOptionsEditor = null;
@@ -1248,13 +1300,17 @@
 
         <div id="redis-config-sentinel-section" class="redis-config-mode-section">
           <div class="form-row">
-            <label for="redis-config-sentinel-master"><i class="fa fa-tag"></i> Name</label>
+            <label for="redis-config-sentinel-master"><i class="fa fa-tag"></i> Master name</label>
             <input
               type="text"
               id="redis-config-sentinel-master"
+              aria-describedby="redis-config-sentinel-master-hint"
               class="redis-config-half-input"
               placeholder="mymaster"
             />
+          </div>
+          <div class="redis-field-hint" id="redis-config-sentinel-master-hint">
+            The Sentinel group name of the master, for example mymaster
           </div>
           <div class="form-row">
             <label for="redis-config-sentinel-role"><i class="fa fa-random"></i> Role</label>
@@ -1280,24 +1336,33 @@
               <ol id="redis-config-sentinel-nodes"></ol>
             </div>
           </div>
-          <div class="form-row">
-            <label for="redis-config-sentinel-username"
-              ><i class="fa fa-user"></i> Sentinel user</label
+          <div class="form-row" style="margin-bottom: 2px;">
+            <label id="redis-config-sentinel-auth-label" style="width: auto;"
+              ><i class="fa fa-key"></i> Sentinel authentication</label
             >
-            <input type="text" id="redis-config-sentinel-username" class="redis-config-input" />
           </div>
-          <div class="form-row">
-            <label for="redis-config-sentinel-password"
-              ><i class="fa fa-lock"></i> Sentinel password</label
-            >
-            <div class="redis-config-pw-wrap">
-              <input type="password" id="redis-config-sentinel-password" />
+          <div role="group" aria-labelledby="redis-config-sentinel-auth-label">
+            <div class="form-row">
+              <label for="redis-config-sentinel-username"
+                ><i class="fa fa-user"></i> Username</label
+              >
+              <input type="text" id="redis-config-sentinel-username" class="redis-config-input" />
             </div>
-          </div>
-          <div class="form-row">
-            <label for="redis-config-sentinel-tls"><i class="fa fa-shield"></i> Sentinel TLS</label>
-            <input type="checkbox" id="redis-config-sentinel-tls" class="redis-config-checkbox" />
-            <span>Use TLS to the Sentinels</span>
+            <div class="form-row">
+              <label for="redis-config-sentinel-password"
+                ><i class="fa fa-lock"></i> Password</label
+              >
+              <div class="redis-config-pw-wrap">
+                <input type="password" id="redis-config-sentinel-password" />
+              </div>
+            </div>
+            <div class="form-row">
+              <label for="redis-config-sentinel-tls"><i class="fa fa-shield"></i> Security</label>
+              <input type="checkbox" id="redis-config-sentinel-tls" class="redis-config-checkbox" />
+              <label for="redis-config-sentinel-tls" style="width: auto;"
+                >Use TLS to the Sentinels</label
+              >
+            </div>
           </div>
         </div>
       </div>
@@ -1319,6 +1384,10 @@
           <i class="fa fa-magic"></i> Prettify
         </button>
         <span id="redis-config-options-editor-message" class="redis-config-inline-message"></span>
+      </div>
+      <div class="redis-config-connstring-hint">
+        The ioredis options as JSON. The Connection tab shows the common settings. With Environment
+        variable, enter the name of the variable that holds the options.
       </div>
       <div class="form-row redis-config-json-only redis-config-editor-row">
         <div id="redis-config-options-editor" class="node-text-editor"></div>
@@ -1369,7 +1438,7 @@ Connection tab fields:
 - **Single**: a **Transport** of **TCP** (host, port, TLS) or **Unix socket** (a local socket path). It also has an optional ACL username, an optional ACL password, and a logical database.
 - **Redis Cluster**: one or more startup nodes. Each node has an optional ACL username, an optional ACL password, and TLS.
 - **AWS MemoryDB / ElastiCache**: a cluster configuration endpoint with an optional ACL username and password. TLS is on for this provider.
-- **Sentinel**: the Sentinel master name, the **Role**, the Sentinel endpoints (host and port), and one Sentinel user, password, and TLS setting for all endpoints. These three fields become `sentinelUsername`, `sentinelPassword`, and `sentinelTLS`. The form changes only the keys of the fields that you edit. It keeps all other keys, for example `db` and the data node `username` and `tls`. To set these other keys, use the JSON editor. The editor removes a `password` key from an endpoint, because ioredis does not use it. Use the Sentinel password field.
+- **Sentinel**: the **Master name**, the **Role**, the Sentinel endpoints (host and port), and under **Sentinel authentication** one username, password, and TLS setting for all endpoints. These three fields become `sentinelUsername`, `sentinelPassword`, and `sentinelTLS`. When you edit a Sentinel config, the form changes only the keys of the fields that you edit. It keeps all other keys, for example `db` and the data node `username` and `tls`. To set these other keys, use the JSON editor. The editor removes a `password` key from an endpoint, because ioredis does not use it. Use the **Password** field under **Sentinel authentication**. A switch from another mode into Sentinel starts from the Sentinel defaults. It removes the `host`, `port`, and `path` of the old mode, and its username, password, and TLS.
 
 #### Secret storage
 
@@ -1392,7 +1461,7 @@ The test uses these steps:
 3. Send `PING` and expect `PONG`.
 4. Disconnect with `QUIT`.
 
-The result shows next to the button. Put the pointer on the result to see the connection event names and times.
+The result shows below the button. Put the pointer on the result to see the connection event names and times.
 
 The result and the run-time log hold only a fixed message and an error code (for example `ECONNREFUSED`). They do not hold options, passwords, or error text from the server. The node logs a failure with `[env]` or `inline JSON` as the source of the options.
 
@@ -1452,7 +1521,7 @@ The AWS MemoryDB / ElastiCache provider saves the endpoint as one startup node w
 Sentinel mode saves an options object for ioredis Sentinel. It has a master `name` and a `sentinels` array.
 
 - If the Redis master and replicas need ACL authentication, add `username` and `password` at the top level of **ConnString**.
-- If the Sentinel endpoints need authentication or TLS, use `sentinelUsername`, `sentinelPassword`, and `sentinelTLS`. The **Sentinel TLS** checkbox sets `sentinelTLS`. For TLS to the Redis server that Sentinel finds, also set `tls` and `"enableTLSForSentinelMode": true` in **ConnString**.
+- If the Sentinel endpoints need authentication or TLS, use `sentinelUsername`, `sentinelPassword`, and `sentinelTLS`. The **Use TLS to the Sentinels** checkbox sets `sentinelTLS`. For TLS to the Redis server that Sentinel finds, also set `tls` and `"enableTLSForSentinelMode": true` in **ConnString**.
 
 The **Role** select sets which server the connection uses. The role applies to every node that uses this config node, also to nodes with their own connection.
 
@@ -1587,8 +1656,24 @@ If the options set `"enableOfflineQueue": false` and hold no `maintNotifications
       return this.name || this.topic || "redis in";
     },
     oneditprepare: function () {
+      // The meaning of Topic changes with the Method.
+      var TOPIC_HINTS = {
+        blpop: ["List key", "One list key, for example jobs:queue"],
+        brpop: ["List key", "One list key, for example jobs:queue"],
+        bzpopmin: ["Sorted set key", "One sorted set key, for example jobs:priority"],
+        bzpopmax: ["Sorted set key", "One sorted set key, for example jobs:priority"],
+        subscribe: ["Channel", "The channel name, for example sensors:temperature"],
+        psubscribe: ["Channel pattern", "A channel pattern, for example news.*"],
+        xreadgroup: [
+          "Stream key and start ID",
+          "Stream key and start ID, for example mystream:> (the last colon separates them)",
+        ],
+      };
       function toggleFields() {
         var cmd = $("#node-input-command").val();
+        var hint = TOPIC_HINTS[cmd] || ["Topic", ""];
+        $("#node-input-topic").attr("placeholder", hint[0]);
+        $("#node-input-topic-hint").text(hint[1]);
         var isXreadgroup = cmd === "xreadgroup";
         var hasPubSub = cmd === "subscribe" || cmd === "psubscribe";
         $("#node-input-groupname-row").toggle(isXreadgroup);
@@ -1618,8 +1703,14 @@ If the options set `"enableOfflineQueue": false` and hold no `maintNotifications
   </div>
   <div class="form-row">
     <label for="node-input-topic"><i class="fa fa-key"></i> Topic</label>
-    <input type="text" id="node-input-topic" placeholder="Topic" />
+    <input
+      type="text"
+      id="node-input-topic"
+      placeholder="Topic"
+      aria-describedby="node-input-topic-hint"
+    />
   </div>
+  <div class="redis-field-hint" id="node-input-topic-hint"></div>
   <div class="form-row">
     <label for="node-input-command"><i class="fa fa-terminal"></i> Method</label>
     <select id="node-input-command">
@@ -1641,8 +1732,16 @@ If the options set `"enableOfflineQueue": false` and hold no `maintNotifications
     <input type="text" id="node-input-consumername" placeholder="Consumer name" />
   </div>
   <div class="form-row" id="node-input-timeout-row">
-    <label for="node-input-timeout"><i class="fa fa-clock-o"></i> Timeout</label>
-    <input type="text" id="node-input-timeout" placeholder="0" />
+    <label for="node-input-timeout"><i class="fa fa-clock-o"></i> Timeout (s)</label>
+    <input
+      type="text"
+      id="node-input-timeout"
+      placeholder="0"
+      aria-describedby="node-input-timeout-hint"
+    />
+    <div class="redis-field-hint" id="node-input-timeout-hint" style="margin-top: 6px;">
+      0 waits with no limit.
+    </div>
   </div>
   <div class="form-row" id="node-input-drain-row">
     <label for="node-input-drain"><i class="fa fa-list"></i> Drain</label>
@@ -1653,7 +1752,15 @@ If the options set `"enableOfflineQueue": false` and hold no `maintNotifications
   </div>
   <div class="form-row" id="node-input-batchsize-row">
     <label for="node-input-batchsize"><i class="fa fa-th-list"></i> Batch size</label>
-    <input type="text" id="node-input-batchsize" placeholder="100" />
+    <input
+      type="text"
+      id="node-input-batchsize"
+      placeholder="100"
+      aria-describedby="node-input-batchsize-hint"
+    />
+    <div class="redis-field-hint" id="node-input-batchsize-hint" style="margin-top: 6px;">
+      2 to 1000. Items in a batch are lost if Node-RED stops before it sends them.
+    </div>
   </div>
   <div class="form-row">
     <label for="node-input-obj">&nbsp;</label>
@@ -2310,7 +2417,15 @@ The *redis-lua-script* node runs scripts and functions (`EVAL`, `EVALSHA`, `FCAL
   </div>
   <div class="form-row">
     <label for="node-input-keyval"><i class="fa fa-list-ol"></i> Keys</label>
-    <input id="node-input-keyval" style="width: 60px; height: 1.7em;" value="0" />
+    <input
+      id="node-input-keyval"
+      style="width: 60px; height: 1.7em;"
+      value="0"
+      aria-describedby="node-input-keyval-hint"
+    />
+  </div>
+  <div class="redis-field-hint" id="node-input-keyval-hint">
+    The first N items of msg.payload are key names. The other items are arguments.
   </div>
   <div class="form-row" id="redis-lua-fname-row">
     <label for="node-input-fname"><i class="fa fa-bolt"></i> Function</label>
@@ -2479,7 +2594,16 @@ return cur
   </div>
   <div class="form-row">
     <label for="node-input-topic"><i class="fa fa-key"></i> Topic</label>
-    <input type="text" id="node-input-topic" placeholder="Topic" />
+    <input
+      type="text"
+      id="node-input-topic"
+      placeholder="Context key"
+      aria-describedby="node-input-topic-hint"
+    />
+  </div>
+  <div class="redis-field-hint" id="node-input-topic-hint">
+    The context key that holds the client, for example redis. The help tells how to read the client
+    and which context store holds it.
   </div>
   <div class="form-row">
     <label for="node-input-location"><i class="fa fa-terminal"></i> Context</label>

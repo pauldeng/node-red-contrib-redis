@@ -2,7 +2,7 @@
 
 const fs = require("fs");
 const path = require("path");
-const { on, once } = require("node:events");
+const { EventEmitter, on, once } = require("node:events");
 const { test, expect } = require("playwright/test");
 const {
   deploy,
@@ -571,6 +571,19 @@ test.describe("Node-RED Redis editor", () => {
     await waitForEditTray(page);
 
     await page.waitForSelector("#node-input-command", { state: "visible" });
+    // U6: the Topic placeholder and hint follow the Method.
+    for (const [command, placeholder, hint] of [
+      ["blpop", "List key", "One list key"],
+      ["bzpopmin", "Sorted set key", "One sorted set key"],
+      ["psubscribe", "Channel pattern", "news.*"],
+      ["xreadgroup", "Stream key and start ID", "mystream:>"],
+      ["blpop", "List key", "One list key"],
+    ]) {
+      await setSelectValue(page, "#node-input-command", command);
+      await expect(page.locator("#node-input-topic")).toHaveAttribute("placeholder", placeholder);
+      await expect(page.locator("#node-input-topic-hint")).toBeVisible();
+      await expect(page.locator("#node-input-topic-hint")).toContainText(hint);
+    }
     await expect(page.locator("#node-input-timeout-row")).toBeVisible();
     await expect(page.locator("#node-input-groupname-row")).toBeHidden();
     await expect(page.locator("#node-input-consumername-row")).toBeHidden();
@@ -590,6 +603,17 @@ test.describe("Node-RED Redis editor", () => {
     await expect(page.locator("#node-input-batchsize-row")).toBeHidden();
     await setSelectValue(page, "#node-input-drain", "batch");
     await expect(page.locator("#node-input-batchsize-row")).toBeVisible();
+    // U7: the unit and the batch loss warning show with their fields.
+    await expect(page.locator("label[for=node-input-timeout]")).toContainText("Timeout (s)");
+    const timeoutHint = page.locator("#node-input-timeout-row .redis-field-hint");
+    await expect(timeoutHint).toBeVisible();
+    await expect(timeoutHint).toHaveText("0 waits with no limit.");
+    const batchHint = page.locator("#node-input-batchsize-row .redis-field-hint");
+    await expect(batchHint).toBeVisible();
+    await expect(batchHint).toContainText("2 to 1000");
+    await expect(batchHint).toContainText(
+      "Items in a batch are lost if Node-RED stops before it sends them."
+    );
     await setInputValue(page, "#node-input-batchsize", "1");
     await expect(page.locator("#node-input-batchsize")).toHaveClass(/input-error/);
     await setInputValue(page, "#node-input-batchsize", "");
@@ -1087,8 +1111,11 @@ test.describe("Node-RED Redis editor", () => {
     await test.step("switching from Single into Sentinel does not carry the password", async () => {
       await load({ host: "127.0.0.1", port: 6379 }, { password: "single-pw" });
       await setSelectValue(page, "#redis-config-mode", "sentinel");
+      await expect(page.locator("#redis-config-sentinel-master")).toHaveValue("mymaster");
       const payload = await testPayload();
       expect(payload).not.toHaveProperty("password");
+      expect(payload).not.toHaveProperty("host");
+      expect(payload).not.toHaveProperty("port");
       expect(payload.name).toBe("mymaster");
       expect(payload.sentinels).toEqual([{ host: "127.0.0.1", port: 26379 }]);
       const result = await saved();
@@ -1118,6 +1145,60 @@ test.describe("Node-RED Redis editor", () => {
       }
       expect(sent).toBe(0);
     });
+  });
+
+  // U1: a change in the dialog clears the Test result, and the reply of an older Test
+  // request does not show.
+  test("redis-config clears a stale Test result", async ({ page }) => {
+    nodeRed = await startNodeRed(noauthOptions());
+    await openEditor(page, nodeRed.url);
+    const gate = new EventEmitter();
+    let hold = false;
+    await page.route("**/redis-config/test", async (route) => {
+      if (hold) {
+        await once(gate, "release", { signal: AbortSignal.timeout(10_000) });
+      }
+      await route.fulfill({ json: { success: true, message: "ok", durationMs: 1, events: [] } });
+    });
+    const message = page.locator("#redis-config-tab-connection .redis-config-test-message");
+    const button = page.locator("#redis-config-tab-connection .redis-config-test-button");
+    await openRedisConfig(page);
+
+    await button.click();
+    await expect(message).toContainText("ok");
+    await setInputValue(page, "#redis-config-single-port", "6380");
+    await expect(message).toHaveText("");
+
+    hold = true;
+    const requests = on(page, "request", { signal: AbortSignal.timeout(10_000) });
+    await button.click();
+    for await (const [request] of requests) {
+      if (request.url().endsWith("/redis-config/test")) {
+        break;
+      }
+    }
+    await expect(message).toHaveText("Testing...");
+    await setInputValue(page, "#redis-config-single-port", "6381");
+    await expect(message).toHaveText("");
+    // jQuery fires ajaxComplete after the success handler of the reply has run.
+    await page.evaluate(() => {
+      $(document).on("ajaxComplete.redisTest", (_event, _xhr, settings) => {
+        if (settings.url === "redis-config/test") {
+          $(document).off("ajaxComplete.redisTest");
+          console.log("redis-test-reply-handled");
+        }
+      });
+    });
+    const logs = on(page, "console", { signal: AbortSignal.timeout(10_000) });
+    gate.emit("release");
+    for await (const [entry] of logs) {
+      if (entry.text() === "redis-test-reply-handled") {
+        break;
+      }
+    }
+    await expect(message).toHaveText("");
+    await page.locator("#node-config-dialog-cancel").click();
+    await page.locator("#node-config-dialog-edit-form").waitFor({ state: "hidden" });
   });
 
   test("redis-command default command is uppercase SET and the field is required", async ({
