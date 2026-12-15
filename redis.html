@@ -99,6 +99,7 @@
   .redis-config-list-fields-auth {
     grid-template-columns: minmax(0, 1.2fr) 76px minmax(0, 0.8fr) minmax(0, 0.8fr) 34px;
   }
+  .redis-config-list-header-basic,
   .redis-config-list-header-auth {
     box-sizing: border-box;
     padding-right: 34px;
@@ -222,13 +223,13 @@
       var isSyncing = false;
       var optionsEditor = null;
       var singleTcpFamily;
+      var formMode;
       var lastEnvOptions =
         this.optionsType === "env" ? $("#node-config-input-options").val() || "" : "";
       // Node-RED sets autocomplete="off" on dialog inputs. Browsers ignore it for passwords.
-      $("#redis-config-single-password, #redis-config-cluster-password").attr(
-        "autocomplete",
-        "new-password"
-      );
+      $(
+        "#redis-config-single-password, #redis-config-cluster-password, #redis-config-sentinel-password"
+      ).attr("autocomplete", "new-password");
       var asNumber = RedisEditor.asNumber;
       var parseEndpoint = RedisEditor.parseEndpoint;
       var formatEndpoint = RedisEditor.formatEndpoint;
@@ -324,9 +325,16 @@
           .editableList("items")
           .each(function () {
             var row = $(this);
+            // A removed row fades out for 300 ms before Node-RED deletes it.
+            if (row.closest("li").hasClass("red-ui-editableList-item-deleting")) {
+              return;
+            }
             var item = {
               host: row.find(".redis-config-node-host").val(),
               port: row.find(".redis-config-node-port").val(),
+              saved: row.data("saved"),
+              hostEdited: !!row.find(".redis-config-node-host").data("edited"),
+              portEdited: !!row.find(".redis-config-node-port").data("edited"),
             };
             if (row.find(".redis-config-node-username").length) {
               item.username = row.find(".redis-config-node-username").val();
@@ -411,8 +419,19 @@
                 )
                 .appendTo(fields);
             }
+            // Sentinel rows patch the saved endpoint object: see buildSentinelOptions.
+            row.data("saved", data && data.saved);
+            row.find("input").on("input change", function () {
+              $(this).data("edited", true);
+            });
             row.find("input").on("change keyup", syncConnectionToEditor);
+            syncConnectionToEditor();
           },
+        });
+        // Node-RED marks the row at once and deletes it after a 300 ms fade. Sync at the mark,
+        // so that Done in that time keeps the removal.
+        $(selector).on("click", ".red-ui-editableList-item-remove", function () {
+          syncConnectionToEditor();
         });
       }
 
@@ -462,8 +481,8 @@
           awsNode.dnsLookupStrategy = "identity";
           return [awsNode];
         }
-        return getListItems("#redis-config-cluster-nodes").map(function (item, index) {
-          var nodeOptions = Object.assign({}, cleanKnownClusterNodeKeys(existingNodes[index]), {
+        return getListItems("#redis-config-cluster-nodes").map(function (item) {
+          var nodeOptions = Object.assign({}, cleanKnownClusterNodeKeys(item.saved), {
             host: (item.host || "127.0.0.1").trim(),
             port: asNumber(item.port, 6379),
           });
@@ -476,32 +495,73 @@
         });
       }
 
+      // Patch, never rebuild: while the options are already Sentinel options, keep every saved
+      // key and write only the key of a field that the user edited. A switch into Sentinel
+      // starts from the defaults that the form shows.
       function buildSentinelOptions(existing) {
-        var base = cleanKnownSentinelKeys(existing || {});
-        var sentinelItems = getListItems("#redis-config-sentinel-nodes");
-        base.name = ($("#redis-config-sentinel-master").val() || "mymaster").trim();
-        base.sentinels = sentinelItems.map(function (item) {
-          return {
-            host: (item.host || "127.0.0.1").trim(),
-            port: asNumber(item.port, 26379),
-          };
-        });
-        var sentinelAuth = sentinelItems.find(function (item) {
-          return (item.username || "").trim() || item.password || item.tls;
-        });
-        if (sentinelAuth) {
-          var sentinelUsername = (sentinelAuth.username || "").trim();
-          if (sentinelUsername) {
-            base.sentinelUsername = sentinelUsername;
+        var patch = !!(existing && !Array.isArray(existing) && Array.isArray(existing.sentinels));
+        var base = patch ? JSON.parse(JSON.stringify(existing)) : cleanKnownSentinelKeys(existing);
+        base.sentinels = getListItems("#redis-config-sentinel-nodes").map(function (item) {
+          var endpoint = item.saved ? JSON.parse(JSON.stringify(item.saved)) : {};
+          delete endpoint.password;
+          if (!item.saved || item.hostEdited) {
+            endpoint.host = (item.host || "127.0.0.1").trim();
           }
-          if (sentinelAuth.password) {
-            base.sentinelPassword = sentinelAuth.password;
+          if (!item.saved || item.portEdited) {
+            endpoint.port = asNumber(item.port, 26379);
           }
-          if (sentinelAuth.tls) {
+          return endpoint;
+        });
+        var edited = function (selector) {
+          return !patch || !!$(selector).data("edited");
+        };
+        if (edited("#redis-config-sentinel-master")) {
+          base.name = ($("#redis-config-sentinel-master").val() || "mymaster").trim();
+        }
+        if (edited("#redis-config-sentinel-username")) {
+          var username = ($("#redis-config-sentinel-username").val() || "").trim();
+          if (username) {
+            base.sentinelUsername = username;
+          } else {
+            delete base.sentinelUsername;
+          }
+        }
+        if (edited("#redis-config-sentinel-password")) {
+          var password = $("#redis-config-sentinel-password").val();
+          if (password) {
+            base.sentinelPassword = password;
+          } else {
+            delete base.sentinelPassword;
+          }
+        }
+        if (edited("#redis-config-sentinel-tls")) {
+          if (!$("#redis-config-sentinel-tls").is(":checked")) {
+            delete base.sentinelTLS;
+          } else if (!base.sentinelTLS) {
             base.sentinelTLS = {};
           }
         }
         return base;
+      }
+
+      // Leaving Sentinel removes the Sentinel-only keys.
+      function withoutSentinelKeys(options) {
+        if (!options || typeof options !== "object" || Array.isArray(options)) {
+          return options;
+        }
+        var copy = Object.assign({}, options);
+        [
+          "sentinels",
+          "name",
+          "role",
+          "sentinelUsername",
+          "sentinelPassword",
+          "sentinelTLS",
+          "enableTLSForSentinelMode",
+        ].forEach(function (key) {
+          delete copy[key];
+        });
+        return copy;
       }
 
       function detectMode(options) {
@@ -528,9 +588,22 @@
         return "cluster";
       }
 
+      // A switch into Sentinel starts from the defaults, not from the hidden Sentinel fields.
+      function resetSentinelForm() {
+        isSyncing = true;
+        $("#redis-config-sentinel-section input[type=text], #redis-config-sentinel-password").val(
+          ""
+        );
+        $("#redis-config-sentinel-tls").prop("checked", false);
+        $("#redis-config-sentinel-section input").removeData("edited");
+        setListItems("#redis-config-sentinel-nodes", [], 26379);
+        isSyncing = false;
+      }
+
       function populateFormFromOptions(options) {
         isSyncing = true;
         var mode = detectMode(options);
+        formMode = mode;
         $("#redis-config-mode").val(mode);
         $("#node-config-input-cluster").prop("checked", mode === "cluster");
 
@@ -564,29 +637,26 @@
                   username: item.username || "",
                   password: item.password || "",
                   tls: hasTls(item),
+                  saved: item,
                 };
               }),
               6379
             );
           }
         } else if (mode === "sentinel") {
-          $("#redis-config-sentinel-master").val((options && options.name) || "mymaster");
-          var sentinelUsername = (options && options.sentinelUsername) || "";
-          var sentinelPassword = (options && options.sentinelPassword) || "";
-          var sentinelTls = !!(options && options.sentinelTLS);
-          setListItems(
-            "#redis-config-sentinel-nodes",
-            (options.sentinels || []).map(function (item) {
-              return {
-                host: item.host || "127.0.0.1",
-                port: item.port || 26379,
-                username: item.username || sentinelUsername,
-                password: item.password || sentinelPassword,
-                tls: item.tls !== undefined ? hasTls(item) : sentinelTls,
-              };
-            }),
-            26379
-          );
+          $("#redis-config-sentinel-master").val(options.name || "mymaster");
+          $("#redis-config-sentinel-username").val(options.sentinelUsername || "");
+          $("#redis-config-sentinel-password").val(options.sentinelPassword || "");
+          $("#redis-config-sentinel-tls").prop("checked", !!options.sentinelTLS);
+          $("#redis-config-sentinel-section input").removeData("edited");
+          $("#redis-config-sentinel-nodes").editableList("empty");
+          options.sentinels.forEach(function (item) {
+            $("#redis-config-sentinel-nodes").editableList("addItem", {
+              host: (item && item.host) || "127.0.0.1",
+              port: (item && item.port) || 26379,
+              saved: item && typeof item === "object" ? item : {},
+            });
+          });
         } else {
           options = options || {};
           var transport = options.path ? "unix" : "tcp";
@@ -670,12 +740,6 @@
         ) {
           setListItems("#redis-config-cluster-nodes", [], 6379);
         }
-        if (
-          mode === "sentinel" &&
-          $("#redis-config-sentinel-nodes").editableList("items").length === 0
-        ) {
-          setListItems("#redis-config-sentinel-nodes", [], 26379);
-        }
         updateConnectionEditability();
         updateSinglePathValidation();
       }
@@ -709,7 +773,10 @@
         } else if (mode === "sentinel") {
           value = buildSentinelOptions(existing);
         } else {
-          value = buildSingleOptions(existing);
+          // Only options that leave Sentinel lose the Sentinel keys.
+          value = buildSingleOptions(
+            existing && Array.isArray(existing.sentinels) ? withoutSentinelKeys(existing) : existing
+          );
         }
         var jsonStr = prettyOptions(value);
         $("#node-config-input-options").val(jsonStr);
@@ -777,18 +844,18 @@
         var type = $("#redis-config-options-type").val() || "json";
         var options;
         if (type === "json") {
+          try {
+            JSON.parse(optionsEditor.getValue());
+          } catch (err) {
+            setTestMessage(target, "error", "Invalid JSON");
+            return null;
+          }
           if (!updateSinglePathValidation()) {
             setTestMessage(target, "error", "A socket path is required");
             return null;
           }
           syncConnectionToEditor();
           options = optionsEditor.getValue();
-          try {
-            JSON.parse(options || "{}");
-          } catch (err) {
-            setTestMessage(target, "error", "Invalid JSON: " + err.message);
-            return null;
-          }
           $("#node-config-input-options").val(options);
         } else {
           options = $("#redis-config-options-raw").val();
@@ -855,7 +922,7 @@
       }
 
       createNodeList("#redis-config-cluster-nodes", 6379, { authFields: true });
-      createNodeList("#redis-config-sentinel-nodes", 26379, { authFields: true });
+      createNodeList("#redis-config-sentinel-nodes", 26379);
       node.redisConfigResizeLayout = resizeConfigLayout;
 
       optionsEditor = RED.editor.createEditor({
@@ -876,6 +943,7 @@
       );
       populateFormFromOptions(initialOptions);
       if ($("#redis-config-options-type").val() === "json") {
+        setEditorValue(prettyOptions(initialOptions));
         syncConnectionToEditor();
       }
       redisConfigTabs.activateTab(initialTabId);
@@ -883,10 +951,19 @@
       $("#redis-config-mode, #redis-config-cluster-provider, #redis-config-single-transport").on(
         "change input click keyup",
         function () {
+          var mode = $("#redis-config-mode").val();
+          if (mode === "sentinel" && formMode !== "sentinel") {
+            resetSentinelForm();
+          }
+          formMode = mode;
           updateVisibility();
           syncConnectionToEditor();
         }
       );
+      // Bound before the sync handler: the sync reads these marks.
+      $("#redis-config-sentinel-section input").on("input change", function () {
+        $(this).data("edited", true);
+      });
       $("#redis-config-connection-tab input, #redis-config-connection-tab select").on(
         "change keyup",
         syncConnectionToEditor
@@ -949,6 +1026,17 @@
           }
         }
         if (parsed !== null && parsed !== undefined) {
+          // ioredis does not read an endpoint password: keep it out of the saved flow.
+          if (parsed && Array.isArray(parsed.sentinels)) {
+            parsed.sentinels.forEach(function (endpoint) {
+              if (endpoint && typeof endpoint === "object") {
+                delete endpoint.password;
+              }
+            });
+          } else if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            // Options that are no longer Sentinel options keep no Sentinel password.
+            delete parsed.sentinelPassword;
+          }
           var result = RedisEditor.extractSecrets(parsed);
           $("#node-config-input-options").val(JSON.stringify(result.stripped));
           $("#node-config-input-secrets").val(
@@ -1118,16 +1206,28 @@
                   </div>
                   <div class="form-row" style="margin-bottom: 6px;">
                       <div class="redis-config-list-panel" style="width: 100% !important; display: block;">
-                          <div class="redis-config-list-header redis-config-list-header-auth">
+                          <div class="redis-config-list-header redis-config-list-header-basic">
                               <span>Host</span>
                               <span>Port</span>
-                              <span>Username</span>
-                              <span>Password</span>
-                              <span class="redis-config-list-tls-heading">TLS</span>
                               <span class="redis-config-list-delete-heading"></span>
                           </div>
                           <ol id="redis-config-sentinel-nodes"></ol>
                       </div>
+                  </div>
+                  <div class="form-row">
+                      <label for="redis-config-sentinel-username"><i class="fa fa-user"></i> Sentinel user</label>
+                      <input type="text" id="redis-config-sentinel-username" class="redis-config-input">
+                  </div>
+                  <div class="form-row">
+                      <label for="redis-config-sentinel-password"><i class="fa fa-lock"></i> Sentinel password</label>
+                      <div class="redis-config-pw-wrap">
+                          <input type="password" id="redis-config-sentinel-password">
+                      </div>
+                  </div>
+                  <div class="form-row">
+                      <label for="redis-config-sentinel-tls"><i class="fa fa-shield"></i> Sentinel TLS</label>
+                      <input type="checkbox" id="redis-config-sentinel-tls" class="redis-config-checkbox">
+                      <span>Use TLS to the Sentinels</span>
                   </div>
               </div>
           </div>
@@ -1187,7 +1287,7 @@ Connection tab fields:
 - **Single**: a **Transport** of **TCP** (host, port, TLS) or **Unix socket** (a local socket path). It also has an optional ACL username, an optional ACL password, and a logical database.
 - **Redis Cluster**: one or more startup nodes. Each node has an optional ACL username, an optional ACL password, and TLS.
 - **AWS MemoryDB / ElastiCache**: a cluster configuration endpoint with an optional ACL username and password. TLS is on for this provider.
-- **Sentinel**: the Sentinel master name and the Sentinel endpoints. The username, password, and TLS fields of an endpoint become `sentinelUsername`, `sentinelPassword`, and `sentinelTLS`.
+- **Sentinel**: the Sentinel master name, the Sentinel endpoints (host and port), and one Sentinel user, password, and TLS setting for all endpoints. These three fields become `sentinelUsername`, `sentinelPassword`, and `sentinelTLS`. The form changes only the keys of the fields that you edit. It keeps all other keys, for example `role`, `db`, and the data node `username` and `tls`. To set these other keys, use the JSON editor. The editor removes a `password` key from an endpoint, because ioredis does not use it. Use the Sentinel password field.
 
 #### Secret storage
 
@@ -1216,7 +1316,7 @@ The result and the run-time log hold only a fixed message and an error code (for
 
 The test always ends within 10 seconds. It limits `connectTimeout`, `commandTimeout`, and the Sentinel and Cluster timeouts. It does not try again.
 
-For a Sentinel configuration, the test also sends `ROLE` and compares the reply with the requested `role`. A mismatch is a failure. If `ROLE` is not available, the result says "connected, role not verified".
+For a Sentinel configuration, the test also sends `ROLE` and compares the reply with the requested `role`. For `"role": "slave-master"`, a replica or the master is correct, because ioredis uses the master when Sentinel reports no eligible replica. A mismatch is a failure. If `ROLE` is not available, the result says "connected, role not verified".
 
 If you select **Environment variable**, the test first resolves that variable. If the variable is not set, the test reports an error.
 

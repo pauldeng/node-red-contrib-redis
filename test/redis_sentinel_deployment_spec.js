@@ -120,6 +120,36 @@ describeSentinel("Redis Sentinel auth deployment", () => {
     assert.ok(res.durationMs < 11_000);
   });
 
+  it(
+    "redis-config's connection test accepts the replica that role slave-master picks",
+    T,
+    async () => {
+      // With no healthy replica, slave-master uses the master and this test proves nothing.
+      const sentinel = directSentinel();
+      try {
+        const replicas = await sentinel.call("SENTINEL", "REPLICAS", MASTER);
+        const healthy = replicas.some((flat) => {
+          const fields = {};
+          for (let i = 0; i < flat.length; i += 2) {
+            fields[flat[i]] = flat[i + 1];
+          }
+          return fields.flags === "slave" && fields["master-link-status"] === "ok";
+        });
+        assert.ok(healthy, "no healthy replica");
+      } finally {
+        sentinel.disconnect();
+      }
+      const res = await nr.api("POST", "/redis-config/test", {
+        id: "config1",
+        cluster: false,
+        optionsType: "json",
+        options: JSON.stringify(sentinelOptions({ role: "slave-master" })),
+      });
+      assert.equal(res.success, true, JSON.stringify(res));
+      assert.equal(res.roleVerified, true);
+    }
+  );
+
   it("redis-command runs on the authenticated Sentinel connection", T, async () => {
     await runSequence(nr, authCases(user));
   });

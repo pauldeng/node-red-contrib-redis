@@ -835,11 +835,239 @@ test.describe("Node-RED Redis editor", () => {
     await test.step("Sentinel splits the sentinel password", async () => {
       await openRedisConfig(page);
       await setSelectValue(page, "#redis-config-mode", "sentinel");
-      await setInputValue(page, "#redis-config-sentinel-nodes .redis-config-node-password", "sp");
+      await setInputValue(page, "#redis-config-sentinel-password", "sp");
       const result = await saved();
       expect(result.options.sentinels.length).toBe(1);
       expect(result.options.sentinelPassword).toBeUndefined();
       expect(result.secrets.sentinelPassword).toBe("sp");
+    });
+  });
+
+  // R4: the Sentinel form patches the saved options. It writes only the key of a field that
+  // the user edits, and keeps every other key.
+  test("redis-config Sentinel form keeps saved options it does not show", async ({ page }) => {
+    nodeRed = await startNodeRed(noauthOptions());
+    await openEditor(page, nodeRed.url);
+
+    const fixture = {
+      name: "prod-master",
+      role: "slave",
+      sentinels: [
+        { host: "10.0.0.1", port: 26379, family: 6 },
+        { host: "10.0.0.2", port: 26380, family: 4, password: "row-pw" },
+        { port: 26381 },
+      ],
+      username: "data-user",
+      tls: { servername: "data.example" },
+      sentinelUsername: "s-user",
+      sentinelTLS: { servername: "s.example" },
+      enableTLSForSentinelMode: true,
+      db: 2,
+      connectTimeout: 5000,
+    };
+    const secrets = { password: "data-pw", sentinelPassword: "s-pw" };
+    // The editor deletes an endpoint password: ioredis does not read it.
+    const kept = () => {
+      const copy = structuredClone(fixture);
+      delete copy.sentinels[1].password;
+      return copy;
+    };
+
+    async function load(options, credentials) {
+      await page.evaluate(
+        ({ options, credentials }) => {
+          const node = RED.nodes.node("redis-config-1");
+          node.options = JSON.stringify(options);
+          node.optionsType = "json";
+          node.cluster = false;
+          node.credentials = { secrets: credentials ? JSON.stringify(credentials) : "" };
+        },
+        { options, credentials }
+      );
+      await openRedisConfig(page);
+    }
+
+    // Clicks Test (the route is stubbed) and returns the options that the request sends.
+    async function testPayload() {
+      const requests = on(page, "request", { signal: AbortSignal.timeout(10_000) });
+      await page.locator("#redis-config-tab-connection .redis-config-test-button").click();
+      for await (const [request] of requests) {
+        if (request.url().endsWith("/redis-config/test")) {
+          return JSON.parse(request.postDataJSON().options);
+        }
+      }
+    }
+
+    async function saved() {
+      await saveConfigDialog(page);
+      return page.evaluate(() => {
+        const node = RED.nodes.node("redis-config-1");
+        return {
+          options: JSON.parse(node.options),
+          secrets: JSON.parse(node.credentials.secrets || "{}"),
+        };
+      });
+    }
+
+    await page.route("**/redis-config/test", (route) =>
+      route.fulfill({ json: { success: true, message: "ok", durationMs: 1, events: [] } })
+    );
+
+    await test.step("open, Test, and save with no edit keep every key", async () => {
+      await load(fixture, secrets);
+      await expect(page.locator("#redis-config-mode")).toHaveValue("sentinel");
+      expect(await testPayload()).toEqual({ ...kept(), ...secrets });
+      expect(await saved()).toEqual({ options: kept(), secrets });
+    });
+
+    await test.step("an edit of row 2 host changes only that key", async () => {
+      await load(fixture, secrets);
+      await setInputValue(
+        page,
+        "#redis-config-sentinel-nodes li:nth-child(2) .redis-config-node-host",
+        "10.0.0.9"
+      );
+      const expected = kept();
+      expected.sentinels[1].host = "10.0.0.9";
+      expect(await testPayload()).toEqual({ ...expected, ...secrets });
+      expect(await saved()).toEqual({ options: expected, secrets });
+    });
+
+    await test.step("removing row 1 and Done at once keep the other rows", async () => {
+      await load(fixture, secrets);
+      await page
+        .locator("#redis-config-sentinel-nodes li:nth-child(1) .red-ui-editableList-item-remove")
+        .click();
+      const expected = kept();
+      expected.sentinels.shift();
+      expect(await saved()).toEqual({ options: expected, secrets });
+    });
+
+    await test.step("removing a Cluster row does not move its options to another row", async () => {
+      await load(
+        [
+          { host: "10.0.0.1", port: 7000, dnsLookupStrategy: "identity" },
+          { host: "10.0.0.2", port: 7001, keepAlive: 1000 },
+        ],
+        null
+      );
+      await page
+        .locator("#redis-config-cluster-nodes li:nth-child(1) .red-ui-editableList-item-remove")
+        .click();
+      expect((await saved()).options).toEqual([{ host: "10.0.0.2", port: 7001, keepAlive: 1000 }]);
+    });
+
+    await test.step("unticking Sentinel TLS deletes only sentinelTLS", async () => {
+      await load(fixture, secrets);
+      await page.locator("#redis-config-sentinel-tls").setChecked(false);
+      const expected = kept();
+      delete expected.sentinelTLS;
+      expect(await testPayload()).toEqual({ ...expected, ...secrets });
+      expect(await saved()).toEqual({ options: expected, secrets });
+    });
+
+    await test.step("switching to Single removes every Sentinel key", async () => {
+      await load(fixture, secrets);
+      await setSelectValue(page, "#redis-config-mode", "single");
+      const result = await saved();
+      for (const key of [
+        "sentinels",
+        "name",
+        "role",
+        "sentinelUsername",
+        "sentinelPassword",
+        "sentinelTLS",
+        "enableTLSForSentinelMode",
+      ]) {
+        expect(result.options, key).not.toHaveProperty(key);
+      }
+      expect(result.secrets).not.toHaveProperty("sentinelPassword");
+    });
+
+    await test.step("Sentinel to Single and back starts from the Sentinel defaults", async () => {
+      await load(fixture, secrets);
+      await setSelectValue(page, "#redis-config-mode", "single");
+      await setSelectValue(page, "#redis-config-mode", "sentinel");
+      const result = await saved();
+      expect(result.options.name).toBe("mymaster");
+      expect(result.options.sentinels).toEqual([{ host: "127.0.0.1", port: 26379 }]);
+      expect(result.options).not.toHaveProperty("sentinelUsername");
+      expect(result.options).not.toHaveProperty("sentinelTLS");
+      expect(result.secrets).not.toHaveProperty("sentinelPassword");
+    });
+
+    await test.step("Done after a JSON edit keeps an endpoint password out of the flow", async () => {
+      await load(fixture, null);
+      await page.evaluate(() =>
+        RED.nodes
+          .node("redis-config-1")
+          .redisConfigOptionsEditor.setValue(
+            JSON.stringify({ name: "m", sentinels: [{ host: "h", port: 1, password: "x" }] }),
+            -1
+          )
+      );
+      expect((await saved()).options).toEqual({ name: "m", sentinels: [{ host: "h", port: 1 }] });
+    });
+
+    await test.step("a JSON edit from Sentinel to Single keeps the Sentinel password out", async () => {
+      await load(fixture, secrets);
+      await page.evaluate(() =>
+        RED.nodes
+          .node("redis-config-1")
+          .redisConfigOptionsEditor.setValue(
+            JSON.stringify({ host: "h", port: 1, password: "p", sentinelPassword: "s-pw" }),
+            -1
+          )
+      );
+      expect(await saved()).toEqual({
+        options: { host: "h", port: 1 },
+        secrets: { password: "p" },
+      });
+    });
+
+    await test.step("a Single config keeps its other keys after open and Done", async () => {
+      await load({ host: "h", port: 1, name: "n", role: "slave" }, null);
+      expect((await saved()).options).toEqual({ host: "h", port: 1, name: "n", role: "slave" });
+    });
+
+    await test.step("a saved empty Sentinel list stays empty after open and Done", async () => {
+      await load({ name: "m", sentinels: [] }, null);
+      expect((await saved()).options).toEqual({ name: "m", sentinels: [] });
+    });
+
+    await test.step("switching from Single into Sentinel does not carry the password", async () => {
+      await load({ host: "127.0.0.1", port: 6379 }, { password: "single-pw" });
+      await setSelectValue(page, "#redis-config-mode", "sentinel");
+      const payload = await testPayload();
+      expect(payload).not.toHaveProperty("password");
+      expect(payload.name).toBe("mymaster");
+      expect(payload.sentinels).toEqual([{ host: "127.0.0.1", port: 26379 }]);
+      const result = await saved();
+      expect(result.options).not.toHaveProperty("password");
+      expect(result.secrets).toEqual({});
+    });
+
+    await test.step("Test with malformed or empty JSON shows an error and sends nothing", async () => {
+      let sent = 0;
+      page.on("request", (request) => {
+        if (request.url().endsWith("/redis-config/test")) {
+          sent += 1;
+        }
+      });
+      for (const text of ["{ not json", ""]) {
+        await load(fixture, secrets);
+        await page.evaluate(
+          (value) => RED.nodes.node("redis-config-1").redisConfigOptionsEditor.setValue(value, -1),
+          text
+        );
+        await page.locator("#redis-config-tab-connection .redis-config-test-button").click();
+        await expect(
+          page.locator("#redis-config-tab-connection .redis-config-test-message")
+        ).toContainText("Invalid JSON");
+        await page.locator("#node-config-dialog-cancel").click();
+        await page.locator("#node-config-dialog-edit-form").waitFor({ state: "hidden" });
+      }
+      expect(sent).toBe(0);
     });
   });
 

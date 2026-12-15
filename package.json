@@ -64,17 +64,17 @@
     "node": ">=24"
   },
   "devDependencies": {
-    "acorn": "^8.19.0",
+    "acorn": "^8.19.2",
     "acorn-walk": "^8.3.5",
     "c8": "^12.0.0",
     "husky": "^9.1.7",
     "lint-staged": "^17.7.0",
     "node-red": "^5.0.10",
-    "playwright": "^1.65.2",
-    "prettier": "^3.10.2",
+    "playwright": "^1.66.0",
+    "prettier": "^3.10.3",
     "v8-to-istanbul": "^9.3.0"
   },
   "dependencies": {
-    "ioredis": "^6.1.1"
+    "ioredis": "^6.2.0"
   }
 }
