@@ -1,6 +1,6 @@
 "use strict";
 
-// redis-lua-script on the real Node-RED harness (docs/PLAN.md 6.2, 6.7), observed only through
+// redis-lua-script on the real Node-RED harness, observed only through
 // the admin API, /comms (status, Debug, Catch), the Node-RED log, a MONITOR client and direct
 // Redis clients. Phase A deploys every non-destructive case once; phase B flushes the script
 // cache and the function libraries once and then checks each recovery path.
@@ -913,5 +913,24 @@ describe("redis-lua-script on the real Node-RED harness", () => {
       assert.ok(!libs.includes("t4fanjoina"), "fan-a kept its connection and did not reload");
       assert.deepEqual(await sharedIds(), ids, "the new node joined the same connection");
     });
+
+    it(
+      "a partial deploy keeps the shared client for one remaining user and releases it with the last",
+      T,
+      async () => {
+        await nr.deploy([
+          fanCfg(),
+          ...flow(fanLua("fan-rm-a", "t4fanrma"), fanLua("fan-rm-b", "t4fanrmb")),
+        ]);
+        await status("fan-rm-a", "library loaded");
+        await status("fan-rm-b", "library loaded");
+        const ids = await sharedIds();
+        assert.equal(ids.length, 1);
+        await nr.deploy([fanCfg(), ...flow(fanLua("fan-rm-a", "t4fanrma"))], "nodes");
+        assert.deepEqual(await sharedIds(), ids, "removing one user keeps the same client");
+        await nr.deploy([fanCfg()], "nodes");
+        assert.deepEqual(await sharedIds(), [], "removing the last user closes the connection");
+      }
+    );
   });
 });

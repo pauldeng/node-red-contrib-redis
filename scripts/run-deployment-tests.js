@@ -38,7 +38,7 @@ async function standaloneSpecs() {
     .map((name) => `test/${name}`);
 }
 
-// Essential specs for GitHub CI (docs/PLAN.md 9.5). The two command matrix specs,
+// Essential specs for GitHub CI. The two command matrix specs,
 // redis_status_slow_spec.js, valkey-auth, the Valkey cluster/Sentinel deployments, single-unix
 // and MemoryDB run locally only.
 const CI_SPECS = [

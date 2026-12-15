@@ -3,7 +3,7 @@
 // lib/connections.js against a real Redis: one set of client listeners for all nodes that
 // share a connection (the status fan-out).
 const assert = require("node:assert");
-const { EventEmitter, on } = require("node:events");
+const { on } = require("node:events");
 const { promisify } = require("node:util");
 const { afterEach, beforeEach, describe, it } = require("node:test");
 const { buildClusterClient, createConnections } = require("../lib/connections");
@@ -85,19 +85,30 @@ describe("connection status fan-out", () => {
     assert.ok(client.listenerCount("error") > 0, "the registry error listener stays");
   });
 
-  it("gives a node that joins a client its current state at once", () => {
-    // A client that is not ready: the joining node gets the state without an event.
-    const rows = [
-      ["reconnecting", "reconnecting", "yellow"],
-      ["end", "disconnected", "red"],
-      ["connecting", "connecting", "yellow"],
-    ];
-    for (const [state, text, fill] of rows) {
-      const fake = Object.assign(new EventEmitter(), { status: state });
+  it("gives a node that joins a client its current state at once", async () => {
+    // The real client in each state: the joining node gets the state without an event.
+    const join = (state, text, fill) => {
+      assert.strictEqual(take(), client, "the joining node gets the shared client");
       const node = fakeNode("j-" + state);
-      const cleanup = conns.attachStatusListeners(node, fake);
+      const cleanup = conns.attachStatusListeners(node, client);
+      assert.strictEqual(client.status, state);
       assert.deepStrictEqual(node.statuses, [{ fill, shape: "ring", text }], state);
       cleanup();
+    };
+    join("connecting", "connecting", "yellow");
+    await ready(client);
+    const reconnecting = on(client, "reconnecting", { signal: AbortSignal.timeout(5000) });
+    client.disconnect(true);
+    for await (const _ of reconnecting) {
+      join("reconnecting", "reconnecting", "yellow");
+      break;
+    }
+    await ready(client);
+    const ended = on(client, "end", { signal: AbortSignal.timeout(5000) });
+    client.disconnect();
+    for await (const _ of ended) {
+      join("end", "disconnected", "red");
+      break;
     }
   });
 

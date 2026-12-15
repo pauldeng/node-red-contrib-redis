@@ -17,7 +17,7 @@ const {
   runSequence,
   statusOf,
 } = require("./helpers/topology");
-const { catchNode, debug, inject } = require("./helpers/flows");
+const { catchNode, debug, flow, inject } = require("./helpers/flows");
 
 // The same spec runs against the Valkey Sentinel deployment (valkey-sentinel-auth).
 const describeSentinel = ["sentinel-auth", "valkey-sentinel-auth"].includes(
@@ -120,6 +120,36 @@ describeSentinel("Redis Sentinel auth deployment", () => {
     assert.ok(res.durationMs < 11_000);
   });
 
+  it(
+    "redis-config's connection test accepts the replica that role slave-master picks",
+    T,
+    async () => {
+      // With no healthy replica, slave-master uses the master and this test proves nothing.
+      const sentinel = directSentinel();
+      try {
+        const replicas = await sentinel.call("SENTINEL", "REPLICAS", MASTER);
+        const healthy = replicas.some((flat) => {
+          const fields = {};
+          for (let i = 0; i < flat.length; i += 2) {
+            fields[flat[i]] = flat[i + 1];
+          }
+          return fields.flags === "slave" && fields["master-link-status"] === "ok";
+        });
+        assert.ok(healthy, "no healthy replica");
+      } finally {
+        sentinel.disconnect();
+      }
+      const res = await nr.api("POST", "/redis-config/test", {
+        id: "config1",
+        cluster: false,
+        optionsType: "json",
+        options: JSON.stringify(sentinelOptions({ role: "slave-master" })),
+      });
+      assert.equal(res.success, true, JSON.stringify(res));
+      assert.equal(res.roleVerified, true);
+    }
+  );
+
   it("redis-command runs on the authenticated Sentinel connection", T, async () => {
     await runSequence(nr, authCases(user));
   });
@@ -221,6 +251,39 @@ describeSentinel("Redis Sentinel auth deployment", () => {
       );
     }
   );
+
+  it("a Role change to Replica moves the config's nodes to a replica", T, async () => {
+    const name = "t4-sentinel-role";
+    // The same nodes in both deploys: only the config changes.
+    const probe = (id, command, topic, payload) => [
+      inject(`i-${id}`, payload, [`c-${id}`], topic),
+      {
+        id: `c-${id}`,
+        type: "redis-command",
+        server: "config1",
+        command,
+        name: command,
+        topic: "",
+        params: "[]",
+        wires: [[`d-${id}`]],
+      },
+      catchNode(`x-${id}`, [`c-${id}`], [`d-${id}`]),
+      debug(`d-${id}`),
+    ];
+    const nodes = flow(probe("f1-role", "ROLE"), probe("f1-set", "SET", `${P}f1`, "v"));
+    const onMaster = async () =>
+      (await admin.client("list")).split("\n").filter((line) => line.includes(` name=${name} `));
+
+    await nr.deploy([config({ connectionName: name }), ...nodes]);
+    assert.equal((await runOne(nr, { id: "f1-role" })).payload[0], "master");
+    assert.equal((await runOne(nr, { id: "f1-set" })).payload, "OK");
+    assert.equal((await onMaster()).length, 1, "one shared connection on the master");
+
+    await nr.deploy([config({ connectionName: name, role: "slave" }), ...nodes], "nodes");
+    assert.equal((await runOne(nr, { id: "f1-role" })).payload[0], "slave");
+    assert.match((await runOne(nr, { id: "f1-set" })).error?.message ?? "", /READONLY/);
+    assert.deepEqual(await onMaster(), [], "the old master connection is still open");
+  });
 
   it("redis-command reconnects through Sentinel after a failover", T, async () => {
     const key = `${P}failover`;

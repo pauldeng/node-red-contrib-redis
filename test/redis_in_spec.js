@@ -1,10 +1,10 @@
 "use strict";
 
-// redis-in on the real Node-RED harness (docs/PLAN.md 6.7). Messages are checked inside the
+// redis-in on the real Node-RED harness. Messages are checked inside the
 // flow (seqCheck), so the Debug node only carries { ok } and exact shapes survive its encoding.
 // Data for BLPOP / XREADGROUP is pushed before the read starts; pub/sub waits for the node's
 // "subscribed" status. A MONITOR client proves that a read blocked, the COUNT of a read, and
-// the timeout the node sent (docs/PLAN.md 6.2 rule 4). Stubs of Redis.prototype are gone: the
+// the timeout the node sent. Stubs of Redis.prototype are gone: the
 // transient failures are real (WRONGTYPE on the key, NOGROUP before XGROUP CREATE).
 const { describe, it, before, after } = require("node:test");
 const assert = require("node:assert/strict");

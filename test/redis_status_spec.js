@@ -721,6 +721,9 @@ describe("node status and test-connection route", () => {
       }
     );
 
+    // The fake Sentinel stays: a real Sentinel never names a wrong-role node on request, and a
+    // -role ACL user would have to exist on every data node (ACL users do not replicate). The
+    // normal primary and replica ROLE checks run on sentinel-auth (redis_sentinel_deployment_spec).
     describe("sentinel role verification", () => {
       const ROLE_USER = "t4status-role-user";
 
@@ -740,13 +743,6 @@ describe("node status and test-connection route", () => {
           sentinel.closeAll();
         }
       }
-
-      it("verifies a primary with ROLE", T, async () => {
-        const body = await sentinelBody({}, 200);
-        assert.equal(body.success, true);
-        assert.equal(body.roleVerified, true);
-        assert.equal(body.response, "PONG");
-      });
 
       it("fails on a role mismatch with the ready check off, or with INFO denied", T, async () => {
         const off = await sentinelBody({ role: "slave", enableReadyCheck: false }, 500);
