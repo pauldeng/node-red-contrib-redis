@@ -1,7 +1,7 @@
 "use strict";
 
 // Reply and argument shapes the redis-command node produces for the key, stream, server and
-// Redis 8.10/8.12 command families, on the real Node-RED harness (docs/PLAN.md S2, 6.7).
+// Redis 8.10/8.12 command families, on the real Node-RED harness.
 // One deploy holds every row: inject -> redis-command -> check (exact shape, asserted inside
 // the runtime) -> debug. Rows are seeded through a direct client, so they are independent and
 // run in one pass. Two rows (SLOWLOG, a CONFIG change) need global server state: they run

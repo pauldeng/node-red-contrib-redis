@@ -56,7 +56,7 @@ The cases for the stalled-peer deadline and the stalled-QUIT proxy are in `test/
 
 Each CI deployment job runs with `TEST_COVERAGE=1`. It uploads its raw V8 data (`test-results/coverage/<deployment>/raw`, artifact `coverage-raw-<deployment>`).
 
-The `coverage` job needs the whole matrix, so a failed job fails it. The job downloads all raw folders into one directory. It runs `c8 report` and `c8 check-coverage` for `redis.js` and `lib/**`. The thresholds in `.github/workflows/ci.yml` are one point below the combined value measured in CI: lines 93, branches 87, functions 94.
+The `coverage` job needs the whole matrix. If a matrix job fails, GitHub skips the `coverage` job and does not fail it. Each matrix job is a required check, so the merge stays blocked. The job downloads all raw folders into one directory. It runs `c8 report` and `c8 check-coverage` for `redis.js` and `lib/**`. The thresholds in `.github/workflows/ci.yml` are one point below the combined value measured in CI: lines 93, branches 87, functions 94.
 
 | Set (redis.js + lib/, merged)                                   | Lines | Branches | Functions |
 | --------------------------------------------------------------- | ----- | -------- | --------- |

@@ -83,7 +83,7 @@
   }
   .redis-config-list-header {
     margin-bottom: 4px;
-    color: var(--red-ui-secondary-text-color, #666);
+    color: var(--red-ui-secondary-text-color);
     font-size: 12px;
   }
   .redis-config-list-header span {
@@ -146,7 +146,7 @@
   #redis-config-options-editor {
     position: absolute;
     inset: 0;
-    border: 1px solid var(--red-ui-form-input-border-color, #ccc);
+    border: 1px solid var(--red-ui-form-input-border-color);
     border-radius: 4px;
   }
   .redis-config-test-row {
@@ -163,14 +163,14 @@
   }
   .redis-config-test-message {
     flex: 1;
-    color: var(--red-ui-secondary-text-color, #666);
+    color: var(--red-ui-secondary-text-color);
     text-align: right;
   }
   .redis-config-test-message.redis-config-success {
-    color: var(--red-ui-form-input-success-color, #238823);
+    color: var(--red-ui-text-color-success);
   }
   .redis-config-test-message.redis-config-error {
-    color: var(--red-ui-form-input-error-color, #c00);
+    color: var(--red-ui-text-color-error);
   }
   .redis-config-test-button {
     flex: 0 0 auto;
@@ -178,16 +178,16 @@
   }
   .redis-config-raw-help {
     margin-left: 104px;
-    color: var(--red-ui-secondary-text-color, #666);
+    color: var(--red-ui-secondary-text-color);
     font-size: 12px;
     line-height: 1.4em;
   }
   .redis-config-inline-message {
     margin-left: 10px;
-    color: var(--red-ui-secondary-text-color, #666);
+    color: var(--red-ui-secondary-text-color);
   }
   .redis-config-inline-message.redis-config-error {
-    color: var(--red-ui-form-input-error-color, #c00);
+    color: var(--red-ui-text-color-error);
   }
 </style>
 
@@ -1094,202 +1094,258 @@
   });
 </script>
 
-<script type="text/x-red" data-template-name="redis-config">
+<script type="text/html" data-template-name="redis-config">
   <div class="form-row">
-      <label for="node-config-input-name"><i class="fa fa-tag"></i> Name</label>
-      <input type="text" id="node-config-input-name" placeholder="Name">
+    <label for="node-config-input-name"><i class="fa fa-tag"></i> Name</label>
+    <input type="text" id="node-config-input-name" placeholder="Name" />
   </div>
   <div class="form-row redis-config-tabs-row">
-      <ul id="node-config-redis-tabs"></ul>
+    <ul id="node-config-redis-tabs"></ul>
   </div>
   <div id="node-config-redis-tabs-content">
-      <div id="redis-config-tab-connection">
-          <div id="redis-config-connection-tab">
-              <div class="form-row">
-                  <label for="redis-config-mode"><i class="fa fa-random"></i> Redis Mode</label>
-                  <select id="redis-config-mode" class="redis-config-mode-select">
-                      <option value="single">Single</option>
-                      <option value="cluster">Cluster</option>
-                      <option value="sentinel">Sentinel</option>
-                  </select>
-              </div>
+    <div id="redis-config-tab-connection">
+      <div id="redis-config-connection-tab">
+        <div class="form-row">
+          <label for="redis-config-mode"><i class="fa fa-random"></i> Redis Mode</label>
+          <select id="redis-config-mode" class="redis-config-mode-select">
+            <option value="single">Single</option>
+            <option value="cluster">Cluster</option>
+            <option value="sentinel">Sentinel</option>
+          </select>
+        </div>
 
-              <div id="redis-config-single-section" class="redis-config-mode-section">
-                  <div class="form-row">
-                      <label for="redis-config-single-transport"><i class="fa fa-plug"></i> Transport</label>
-                      <select id="redis-config-single-transport" class="redis-config-mode-select">
-                          <option value="tcp">TCP</option>
-                          <option value="unix">Unix socket</option>
-                      </select>
-                  </div>
-                  <div id="redis-config-single-tcp-section" class="redis-config-provider-section">
-                      <div class="form-row">
-                          <label for="redis-config-single-host"><i class="fa fa-globe"></i> Host</label>
-                          <input type="text" id="redis-config-single-host" class="redis-config-input" placeholder="127.0.0.1">
-                      </div>
-                      <div class="form-row">
-                          <label for="redis-config-single-port"><i class="fa fa-sign-in"></i> Port</label>
-                          <input type="number" id="redis-config-single-port" class="redis-config-small-input" placeholder="6379" min="0">
-                      </div>
-                      <div class="form-row">
-                          <label for="redis-config-single-tls"><i class="fa fa-shield"></i> Security</label>
-                          <input type="checkbox" id="redis-config-single-tls" class="redis-config-checkbox">
-                          <span>Use TLS</span>
-                      </div>
-                  </div>
-                  <div id="redis-config-single-unix-section" class="redis-config-provider-section">
-                      <div class="form-row">
-                          <label for="redis-config-single-path"><i class="fa fa-hdd-o"></i> Socket Path</label>
-                          <input type="text" id="redis-config-single-path" class="redis-config-input" placeholder="/run/redis/redis.sock" required>
-                      </div>
-                      <div class="form-row">
-                          <span id="redis-config-single-path-message" class="redis-config-inline-message"></span>
-                      </div>
-                  </div>
-                  <div class="form-row">
-                      <label for="redis-config-single-username"><i class="fa fa-user"></i> Username</label>
-                      <input type="text" id="redis-config-single-username" class="redis-config-input">
-                  </div>
-                  <div class="form-row">
-                      <label for="redis-config-single-password"><i class="fa fa-lock"></i> Password</label>
-                      <div class="redis-config-pw-wrap">
-                          <input type="password" id="redis-config-single-password">
-                      </div>
-                  </div>
-                  <div class="form-row">
-                      <label for="redis-config-single-db"><i class="fa fa-database"></i> Logical DB</label>
-                      <input type="number" id="redis-config-single-db" class="redis-config-small-input" min="0" placeholder="index">
-                  </div>
-              </div>
-
-              <div id="redis-config-cluster-section" class="redis-config-mode-section">
-                  <div class="form-row">
-                      <label for="redis-config-cluster-provider"><i class="fa fa-sitemap"></i> Provider</label>
-                      <select id="redis-config-cluster-provider" class="redis-config-provider-select">
-                          <option value="cluster">Redis Cluster</option>
-                          <option value="aws">AWS MemoryDB / ElastiCache</option>
-                      </select>
-                  </div>
-                  <div id="redis-config-cluster-manual-section" class="redis-config-provider-section">
-                      <div class="form-row" style="margin-bottom: 2px;">
-                          <label><i class="fa fa-server"></i> Nodes</label>
-                      </div>
-                      <div class="form-row" style="margin-bottom: 6px;">
-                          <div class="redis-config-list-panel" style="width: 100% !important; display: block;">
-                              <div class="redis-config-list-header redis-config-list-header-auth">
-                                  <span>Host</span>
-                                  <span>Port</span>
-                                  <span>Username</span>
-                                  <span>Password</span>
-                                  <span class="redis-config-list-tls-heading">TLS</span>
-                                  <span class="redis-config-list-delete-heading"></span>
-                              </div>
-                              <ol id="redis-config-cluster-nodes"></ol>
-                          </div>
-                      </div>
-                  </div>
-                  <div id="redis-config-cluster-aws-section" class="redis-config-provider-section">
-                      <div class="form-row">
-                          <label for="redis-config-aws-endpoint"><i class="fa fa-globe"></i> Endpoint</label>
-                          <input type="text" id="redis-config-aws-endpoint" class="redis-config-input" placeholder="clustercfg.my-cluster.abc123.memorydb.ap-southeast-2.amazonaws.com:6379">
-                      </div>
-                  </div>
-                  <div id="redis-config-cluster-auth-section" class="redis-config-provider-section">
-                      <div class="form-row">
-                          <label for="redis-config-cluster-username"><i class="fa fa-user"></i> Username</label>
-                          <input type="text" id="redis-config-cluster-username" class="redis-config-input">
-                      </div>
-                      <div class="form-row">
-                          <label for="redis-config-cluster-password"><i class="fa fa-lock"></i> Password</label>
-                          <div class="redis-config-pw-wrap">
-                              <input type="password" id="redis-config-cluster-password">
-                          </div>
-                      </div>
-                      <div class="form-row">
-                          <label for="redis-config-cluster-tls"><i class="fa fa-shield"></i> Security</label>
-                          <input type="checkbox" id="redis-config-cluster-tls" class="redis-config-checkbox">
-                          <span>Use TLS</span>
-                      </div>
-                  </div>
-              </div>
-
-              <div id="redis-config-sentinel-section" class="redis-config-mode-section">
-                  <div class="form-row">
-                      <label for="redis-config-sentinel-master"><i class="fa fa-tag"></i> Name</label>
-                      <input type="text" id="redis-config-sentinel-master" class="redis-config-half-input" placeholder="mymaster">
-                  </div>
-                  <div class="form-row">
-                      <label for="redis-config-sentinel-role"><i class="fa fa-random"></i> Role</label>
-                      <select id="redis-config-sentinel-role" class="redis-config-half-input">
-                          <option value="master">Master</option>
-                          <option value="slave">Replica</option>
-                          <option value="slave-master">Replica with master fallback</option>
-                      </select>
-                      <div class="form-tips" style="margin-top: 6px;">By default, a replica rejects writes. Use a replica role only for read-only flows.</div>
-                  </div>
-                  <div class="form-row" style="margin-bottom: 2px;">
-                      <label><i class="fa fa-server"></i> Sentinels</label>
-                  </div>
-                  <div class="form-row" style="margin-bottom: 6px;">
-                      <div class="redis-config-list-panel" style="width: 100% !important; display: block;">
-                          <div class="redis-config-list-header redis-config-list-header-basic">
-                              <span>Host</span>
-                              <span>Port</span>
-                              <span class="redis-config-list-delete-heading"></span>
-                          </div>
-                          <ol id="redis-config-sentinel-nodes"></ol>
-                      </div>
-                  </div>
-                  <div class="form-row">
-                      <label for="redis-config-sentinel-username"><i class="fa fa-user"></i> Sentinel user</label>
-                      <input type="text" id="redis-config-sentinel-username" class="redis-config-input">
-                  </div>
-                  <div class="form-row">
-                      <label for="redis-config-sentinel-password"><i class="fa fa-lock"></i> Sentinel password</label>
-                      <div class="redis-config-pw-wrap">
-                          <input type="password" id="redis-config-sentinel-password">
-                      </div>
-                  </div>
-                  <div class="form-row">
-                      <label for="redis-config-sentinel-tls"><i class="fa fa-shield"></i> Sentinel TLS</label>
-                      <input type="checkbox" id="redis-config-sentinel-tls" class="redis-config-checkbox">
-                      <span>Use TLS to the Sentinels</span>
-                  </div>
-              </div>
-          </div>
-          <div class="form-row redis-config-test-row">
-              <button type="button" class="red-ui-button redis-config-test-button"><i class="fa fa-plug"></i> Test connection</button>
-              <span class="redis-config-test-message"></span>
-          </div>
-      </div>
-      <div id="redis-config-tab-options" style="display:none">
+        <div id="redis-config-single-section" class="redis-config-mode-section">
           <div class="form-row">
-              <label for="redis-config-options-type"><i class="fa fa-code"></i> Type</label>
-              <select id="redis-config-options-type" class="redis-config-options-type-select">
-                  <option value="json">JSON</option>
-                  <option value="env">Environment variable</option>
-              </select>
-              <button type="button" class="red-ui-button" id="redis-config-prettify-options"><i class="fa fa-magic"></i> Prettify</button>
-              <span id="redis-config-options-editor-message" class="redis-config-inline-message"></span>
+            <label for="redis-config-single-transport"><i class="fa fa-plug"></i> Transport</label>
+            <select id="redis-config-single-transport" class="redis-config-mode-select">
+              <option value="tcp">TCP</option>
+              <option value="unix">Unix socket</option>
+            </select>
           </div>
-          <div class="form-row redis-config-json-only redis-config-editor-row">
-              <div id="redis-config-options-editor" class="node-text-editor"></div>
+          <div id="redis-config-single-tcp-section" class="redis-config-provider-section">
+            <div class="form-row">
+              <label for="redis-config-single-host"><i class="fa fa-globe"></i> Host</label>
+              <input
+                type="text"
+                id="redis-config-single-host"
+                class="redis-config-input"
+                placeholder="127.0.0.1"
+              />
+            </div>
+            <div class="form-row">
+              <label for="redis-config-single-port"><i class="fa fa-sign-in"></i> Port</label>
+              <input
+                type="number"
+                id="redis-config-single-port"
+                class="redis-config-small-input"
+                placeholder="6379"
+                min="0"
+              />
+            </div>
+            <div class="form-row">
+              <label for="redis-config-single-tls"><i class="fa fa-shield"></i> Security</label>
+              <input type="checkbox" id="redis-config-single-tls" class="redis-config-checkbox" />
+              <span>Use TLS</span>
+            </div>
           </div>
-          <div class="form-row redis-config-raw-only" style="display:none">
-              <label for="redis-config-options-raw"><i class="fa fa-cog"></i> <span id="redis-config-options-raw-label">Value</span></label>
-              <input type="text" id="redis-config-options-raw">
+          <div id="redis-config-single-unix-section" class="redis-config-provider-section">
+            <div class="form-row">
+              <label for="redis-config-single-path"><i class="fa fa-hdd-o"></i> Socket Path</label>
+              <input
+                type="text"
+                id="redis-config-single-path"
+                class="redis-config-input"
+                placeholder="/run/redis/redis.sock"
+                required
+              />
+            </div>
+            <div class="form-row">
+              <span
+                id="redis-config-single-path-message"
+                class="redis-config-inline-message"
+              ></span>
+            </div>
           </div>
-          <div class="form-row redis-config-raw-only redis-config-raw-help" id="redis-config-options-raw-help" style="display:none"></div>
-          <div class="form-row redis-config-test-row">
-              <button type="button" class="red-ui-button redis-config-test-button"><i class="fa fa-plug"></i> Test connection</button>
-              <span class="redis-config-test-message"></span>
+          <div class="form-row">
+            <label for="redis-config-single-username"><i class="fa fa-user"></i> Username</label>
+            <input type="text" id="redis-config-single-username" class="redis-config-input" />
           </div>
+          <div class="form-row">
+            <label for="redis-config-single-password"><i class="fa fa-lock"></i> Password</label>
+            <div class="redis-config-pw-wrap">
+              <input type="password" id="redis-config-single-password" />
+            </div>
+          </div>
+          <div class="form-row">
+            <label for="redis-config-single-db"><i class="fa fa-database"></i> Logical DB</label>
+            <input
+              type="number"
+              id="redis-config-single-db"
+              class="redis-config-small-input"
+              min="0"
+              placeholder="index"
+            />
+          </div>
+        </div>
+
+        <div id="redis-config-cluster-section" class="redis-config-mode-section">
+          <div class="form-row">
+            <label for="redis-config-cluster-provider"
+              ><i class="fa fa-sitemap"></i> Provider</label
+            >
+            <select id="redis-config-cluster-provider" class="redis-config-provider-select">
+              <option value="cluster">Redis Cluster</option>
+              <option value="aws">AWS MemoryDB / ElastiCache</option>
+            </select>
+          </div>
+          <div id="redis-config-cluster-manual-section" class="redis-config-provider-section">
+            <div class="form-row" style="margin-bottom: 2px;">
+              <label><i class="fa fa-server"></i> Nodes</label>
+            </div>
+            <div class="form-row" style="margin-bottom: 6px;">
+              <div class="redis-config-list-panel" style="width: 100% !important; display: block;">
+                <div class="redis-config-list-header redis-config-list-header-auth">
+                  <span>Host</span>
+                  <span>Port</span>
+                  <span>Username</span>
+                  <span>Password</span>
+                  <span class="redis-config-list-tls-heading">TLS</span>
+                  <span class="redis-config-list-delete-heading"></span>
+                </div>
+                <ol id="redis-config-cluster-nodes"></ol>
+              </div>
+            </div>
+          </div>
+          <div id="redis-config-cluster-aws-section" class="redis-config-provider-section">
+            <div class="form-row">
+              <label for="redis-config-aws-endpoint"><i class="fa fa-globe"></i> Endpoint</label>
+              <input
+                type="text"
+                id="redis-config-aws-endpoint"
+                class="redis-config-input"
+                placeholder="clustercfg.my-cluster.abc123.memorydb.ap-southeast-2.amazonaws.com:6379"
+              />
+            </div>
+          </div>
+          <div id="redis-config-cluster-auth-section" class="redis-config-provider-section">
+            <div class="form-row">
+              <label for="redis-config-cluster-username"><i class="fa fa-user"></i> Username</label>
+              <input type="text" id="redis-config-cluster-username" class="redis-config-input" />
+            </div>
+            <div class="form-row">
+              <label for="redis-config-cluster-password"><i class="fa fa-lock"></i> Password</label>
+              <div class="redis-config-pw-wrap">
+                <input type="password" id="redis-config-cluster-password" />
+              </div>
+            </div>
+            <div class="form-row">
+              <label for="redis-config-cluster-tls"><i class="fa fa-shield"></i> Security</label>
+              <input type="checkbox" id="redis-config-cluster-tls" class="redis-config-checkbox" />
+              <span>Use TLS</span>
+            </div>
+          </div>
+        </div>
+
+        <div id="redis-config-sentinel-section" class="redis-config-mode-section">
+          <div class="form-row">
+            <label for="redis-config-sentinel-master"><i class="fa fa-tag"></i> Name</label>
+            <input
+              type="text"
+              id="redis-config-sentinel-master"
+              class="redis-config-half-input"
+              placeholder="mymaster"
+            />
+          </div>
+          <div class="form-row">
+            <label for="redis-config-sentinel-role"><i class="fa fa-random"></i> Role</label>
+            <select id="redis-config-sentinel-role" class="redis-config-half-input">
+              <option value="master">Master</option>
+              <option value="slave">Replica</option>
+              <option value="slave-master">Replica with master fallback</option>
+            </select>
+            <div class="form-tips" style="margin-top: 6px;">
+              By default, a replica rejects writes. Use a replica role only for read-only flows.
+            </div>
+          </div>
+          <div class="form-row" style="margin-bottom: 2px;">
+            <label><i class="fa fa-server"></i> Sentinels</label>
+          </div>
+          <div class="form-row" style="margin-bottom: 6px;">
+            <div class="redis-config-list-panel" style="width: 100% !important; display: block;">
+              <div class="redis-config-list-header redis-config-list-header-basic">
+                <span>Host</span>
+                <span>Port</span>
+                <span class="redis-config-list-delete-heading"></span>
+              </div>
+              <ol id="redis-config-sentinel-nodes"></ol>
+            </div>
+          </div>
+          <div class="form-row">
+            <label for="redis-config-sentinel-username"
+              ><i class="fa fa-user"></i> Sentinel user</label
+            >
+            <input type="text" id="redis-config-sentinel-username" class="redis-config-input" />
+          </div>
+          <div class="form-row">
+            <label for="redis-config-sentinel-password"
+              ><i class="fa fa-lock"></i> Sentinel password</label
+            >
+            <div class="redis-config-pw-wrap">
+              <input type="password" id="redis-config-sentinel-password" />
+            </div>
+          </div>
+          <div class="form-row">
+            <label for="redis-config-sentinel-tls"><i class="fa fa-shield"></i> Sentinel TLS</label>
+            <input type="checkbox" id="redis-config-sentinel-tls" class="redis-config-checkbox" />
+            <span>Use TLS to the Sentinels</span>
+          </div>
+        </div>
       </div>
+      <div class="form-row redis-config-test-row">
+        <button type="button" class="red-ui-button redis-config-test-button">
+          <i class="fa fa-plug"></i> Test connection
+        </button>
+        <span class="redis-config-test-message"></span>
+      </div>
+    </div>
+    <div id="redis-config-tab-options" style="display:none">
+      <div class="form-row">
+        <label for="redis-config-options-type"><i class="fa fa-code"></i> Type</label>
+        <select id="redis-config-options-type" class="redis-config-options-type-select">
+          <option value="json">JSON</option>
+          <option value="env">Environment variable</option>
+        </select>
+        <button type="button" class="red-ui-button" id="redis-config-prettify-options">
+          <i class="fa fa-magic"></i> Prettify
+        </button>
+        <span id="redis-config-options-editor-message" class="redis-config-inline-message"></span>
+      </div>
+      <div class="form-row redis-config-json-only redis-config-editor-row">
+        <div id="redis-config-options-editor" class="node-text-editor"></div>
+      </div>
+      <div class="form-row redis-config-raw-only" style="display:none">
+        <label for="redis-config-options-raw"
+          ><i class="fa fa-cog"></i> <span id="redis-config-options-raw-label">Value</span></label
+        >
+        <input type="text" id="redis-config-options-raw" />
+      </div>
+      <div
+        class="form-row redis-config-raw-only redis-config-raw-help"
+        id="redis-config-options-raw-help"
+        style="display:none"
+      ></div>
+      <div class="form-row redis-config-test-row">
+        <button type="button" class="red-ui-button redis-config-test-button">
+          <i class="fa fa-plug"></i> Test connection
+        </button>
+        <span class="redis-config-test-message"></span>
+      </div>
+    </div>
   </div>
-  <input type="hidden" id="node-config-input-options">
-  <input type="hidden" id="node-config-input-optionsType">
-  <input type="hidden" id="node-config-input-secrets">
-  <input type="checkbox" id="node-config-input-cluster" style="display:none;">
+  <input type="hidden" id="node-config-input-options" />
+  <input type="hidden" id="node-config-input-optionsType" />
+  <input type="hidden" id="node-config-input-secrets" />
+  <input type="checkbox" id="node-config-input-cluster" style="display:none;" />
 </script>
 
 <!-- prettier-ignore -->
@@ -1551,57 +1607,62 @@ If the options set `"enableOfflineQueue": false` and hold no `maintNotifications
   });
 </script>
 
-<script type="text/x-red" data-template-name="redis-in">
+<script type="text/html" data-template-name="redis-in">
   <div class="form-row">
-      <label for="node-input-server"><i class="fa fa-globe"></i> Server</label>
-      <input type="text" id="node-input-server" placeholder="Server">
+    <label for="node-input-server"><i class="fa fa-globe"></i> Server</label>
+    <input type="text" id="node-input-server" placeholder="Server" />
   </div>
   <div class="form-row">
-      <label for="node-input-name"><i class="fa fa-tag"></i> Name</label>
-      <input type="text" id="node-input-name" placeholder="Name">
+    <label for="node-input-name"><i class="fa fa-tag"></i> Name</label>
+    <input type="text" id="node-input-name" placeholder="Name" />
   </div>
   <div class="form-row">
-      <label for="node-input-topic"><i class="fa fa-key"></i> Topic</label>
-      <input type="text" id="node-input-topic" placeholder="Topic">
+    <label for="node-input-topic"><i class="fa fa-key"></i> Topic</label>
+    <input type="text" id="node-input-topic" placeholder="Topic" />
   </div>
   <div class="form-row">
-      <label for="node-input-command"><i class="fa fa-terminal"></i> Method</label>
-      <select id="node-input-command">
-          <option value="blpop">BLPOP</option>
-          <option value="brpop">BRPOP</option>
-          <option value="bzpopmin">BZPOPMIN</option>
-          <option value="bzpopmax">BZPOPMAX</option>
-          <option value="subscribe">SUBSCRIBE</option>
-          <option value="psubscribe">PSUBSCRIBE</option>
-          <option value="xreadgroup">XREADGROUP</option>
-      </select>
+    <label for="node-input-command"><i class="fa fa-terminal"></i> Method</label>
+    <select id="node-input-command">
+      <option value="blpop">BLPOP</option>
+      <option value="brpop">BRPOP</option>
+      <option value="bzpopmin">BZPOPMIN</option>
+      <option value="bzpopmax">BZPOPMAX</option>
+      <option value="subscribe">SUBSCRIBE</option>
+      <option value="psubscribe">PSUBSCRIBE</option>
+      <option value="xreadgroup">XREADGROUP</option>
+    </select>
   </div>
   <div class="form-row" id="node-input-groupname-row">
-      <label for="node-input-groupname"><i class="fa fa-users"></i> Group</label>
-      <input type="text" id="node-input-groupname" placeholder="Consumer group name">
+    <label for="node-input-groupname"><i class="fa fa-users"></i> Group</label>
+    <input type="text" id="node-input-groupname" placeholder="Consumer group name" />
   </div>
   <div class="form-row" id="node-input-consumername-row">
-      <label for="node-input-consumername"><i class="fa fa-user"></i> Consumer</label>
-      <input type="text" id="node-input-consumername" placeholder="Consumer name">
+    <label for="node-input-consumername"><i class="fa fa-user"></i> Consumer</label>
+    <input type="text" id="node-input-consumername" placeholder="Consumer name" />
   </div>
   <div class="form-row" id="node-input-timeout-row">
-      <label for="node-input-timeout"><i class="fa fa-clock-o"></i> Timeout</label>
-      <input type="text" id="node-input-timeout" placeholder="0">
+    <label for="node-input-timeout"><i class="fa fa-clock-o"></i> Timeout</label>
+    <input type="text" id="node-input-timeout" placeholder="0" />
   </div>
   <div class="form-row" id="node-input-drain-row">
-      <label for="node-input-drain"><i class="fa fa-list"></i> Drain</label>
-      <select id="node-input-drain">
-          <option value="single">One item per call</option>
-          <option value="batch">In batches</option>
-      </select>
+    <label for="node-input-drain"><i class="fa fa-list"></i> Drain</label>
+    <select id="node-input-drain">
+      <option value="single">One item per call</option>
+      <option value="batch">In batches</option>
+    </select>
   </div>
   <div class="form-row" id="node-input-batchsize-row">
-      <label for="node-input-batchsize"><i class="fa fa-th-list"></i> Batch size</label>
-      <input type="text" id="node-input-batchsize" placeholder="100">
+    <label for="node-input-batchsize"><i class="fa fa-th-list"></i> Batch size</label>
+    <input type="text" id="node-input-batchsize" placeholder="100" />
   </div>
   <div class="form-row">
-      <label for="node-input-obj">&nbsp;</label>
-      <input type="checkbox" id="node-input-obj" style="display:inline-block; width:15px; vertical-align:baseline;"> Parse payload from JSON Object
+    <label for="node-input-obj">&nbsp;</label>
+    <input
+      type="checkbox"
+      id="node-input-obj"
+      style="display:inline-block; width:15px; vertical-align:baseline;"
+    />
+    Parse payload from JSON Object
   </div>
 </script>
 
@@ -1768,34 +1829,39 @@ If the consumer group does not exist, the node logs a warning and tries again au
   });
 </script>
 
-<script type="text/x-red" data-template-name="redis-out">
+<script type="text/html" data-template-name="redis-out">
   <div class="form-row">
-      <label for="node-input-server"><i class="fa fa-globe"></i> Server</label>
-      <input type="text" id="node-input-server" placeholder="Server">
+    <label for="node-input-server"><i class="fa fa-globe"></i> Server</label>
+    <input type="text" id="node-input-server" placeholder="Server" />
   </div>
   <div class="form-row">
-      <label for="node-input-name"><i class="fa fa-tag"></i> Name</label>
-      <input type="text" id="node-input-name" placeholder="Name">
+    <label for="node-input-name"><i class="fa fa-tag"></i> Name</label>
+    <input type="text" id="node-input-name" placeholder="Name" />
   </div>
   <div class="form-row">
-      <label for="node-input-topic"><i class="fa fa-key"></i> Topic</label>
-      <input type="text" id="node-input-topic" placeholder="Topic">
+    <label for="node-input-topic"><i class="fa fa-key"></i> Topic</label>
+    <input type="text" id="node-input-topic" placeholder="Topic" />
   </div>
   <div class="form-row">
-      <label for="node-input-command"><i class="fa fa-terminal"></i> Method</label>
-      <select id="node-input-command">
-          <option value="rpush" selected>RPUSH</option>
-          <option value="lpush">LPUSH</option>
-          <option value="rpushx">RPUSHX</option>
-          <option value="lpushx">LPUSHX</option>
-          <option value="publish">PUBLISH</option>
-          <option value="xadd">XADD</option>
-          <option value="zadd">ZADD</option>
-      </select>
+    <label for="node-input-command"><i class="fa fa-terminal"></i> Method</label>
+    <select id="node-input-command">
+      <option value="rpush" selected>RPUSH</option>
+      <option value="lpush">LPUSH</option>
+      <option value="rpushx">RPUSHX</option>
+      <option value="lpushx">LPUSHX</option>
+      <option value="publish">PUBLISH</option>
+      <option value="xadd">XADD</option>
+      <option value="zadd">ZADD</option>
+    </select>
   </div>
   <div class="form-row">
-      <label for="node-input-obj">&nbsp;</label>
-      <input type="checkbox" id="node-input-obj" style="display:inline-block; width:15px; vertical-align:baseline;"> Serialize payload to JSON Object
+    <label for="node-input-obj">&nbsp;</label>
+    <input
+      type="checkbox"
+      id="node-input-obj"
+      style="display:inline-block; width:15px; vertical-align:baseline;"
+    />
+    Serialize payload to JSON Object
   </div>
 </script>
 
@@ -1938,33 +2004,37 @@ Adds `msg.payload` to the sorted set at **Topic** with a numeric score. If the m
   });
 </script>
 
-<script type="text/x-red" data-template-name="redis-command">
+<script type="text/html" data-template-name="redis-command">
   <div class="form-row">
-      <label for="node-input-server"><i class="fa fa-globe"></i> Server</label>
-      <input type="text" id="node-input-server" placeholder="Server">
+    <label for="node-input-server"><i class="fa fa-globe"></i> Server</label>
+    <input type="text" id="node-input-server" placeholder="Server" />
   </div>
   <div class="form-row">
-      <label for="node-input-name"><i class="fa fa-tag"></i> Name</label>
-      <input type="text" id="node-input-name" placeholder="Name">
+    <label for="node-input-name"><i class="fa fa-tag"></i> Name</label>
+    <input type="text" id="node-input-name" placeholder="Name" />
   </div>
   <div class="form-row">
-      <label for="node-input-topic"><i class="fa fa-key"></i> Topic/Key</label>
-      <input type="text" id="node-input-topic" placeholder="Topic">
+    <label for="node-input-topic"><i class="fa fa-key"></i> Topic/Key</label>
+    <input type="text" id="node-input-topic" placeholder="Topic" />
   </div>
   <div class="form-row">
-      <label for="node-input-command"><i class="fa fa-terminal"></i> Command</label>
-      <input type="text" id="node-input-command" list="node-input-command-list" placeholder="SET">
-      <datalist id="node-input-command-list">
-      </datalist>
+    <label for="node-input-command"><i class="fa fa-terminal"></i> Command</label>
+    <input type="text" id="node-input-command" list="node-input-command-list" placeholder="SET" />
+    <datalist id="node-input-command-list"> </datalist>
   </div>
   <div class="form-row">
-      <label for="node-input-params"><i class="fa fa-server"></i> Params</label>
-      <input type="text" id="node-input-params">
-      <input type="hidden" id="node-input-paramsType">
+    <label for="node-input-params"><i class="fa fa-server"></i> Params</label>
+    <input type="text" id="node-input-params" />
+    <input type="hidden" id="node-input-paramsType" />
   </div>
   <div class="form-row">
-      <label for="node-input-block">&nbsp;</label>
-      <input type="checkbox" id="node-input-block" style="display:inline-block; width:15px; vertical-align:baseline;"> Block Commands (Force use new connection)
+    <label for="node-input-block">&nbsp;</label>
+    <input
+      type="checkbox"
+      id="node-input-block"
+      style="display:inline-block; width:15px; vertical-align:baseline;"
+    />
+    Block Commands (Force use new connection)
   </div>
 </script>
 
@@ -2212,55 +2282,85 @@ The *redis-lua-script* node runs scripts and functions (`EVAL`, `EVALSHA`, `FCAL
   });
 </script>
 
-<script type="text/x-red" data-template-name="redis-lua-script">
+<script type="text/html" data-template-name="redis-lua-script">
   <div class="form-row">
-      <label for="node-input-server"><i class="fa fa-globe"></i> Server</label>
-      <input type="text" id="node-input-server" placeholder="Server">
+    <label for="node-input-server"><i class="fa fa-globe"></i> Server</label>
+    <input type="text" id="node-input-server" placeholder="Server" />
   </div>
   <!-- Flex keeps label + input + the injected library button on one line; the
        100px label basis and 4px gap reproduce the standard form-row metrics
        (inline-block 100px label + whitespace) so inputs stay column-aligned. -->
   <div class="form-row" style="display:flex; align-items:center; flex-wrap:nowrap; column-gap:4px;">
-      <label for="node-input-name" style="flex:0 0 100px; margin-right:0;"><i class="fa fa-tag"></i> Name</label>
-      <input type="text" id="node-input-name" placeholder="Name" style="flex:1 1 auto; width:auto; min-width:50px;">
+    <label for="node-input-name" style="flex:0 0 100px; margin-right:0;"
+      ><i class="fa fa-tag"></i> Name</label
+    >
+    <input
+      type="text"
+      id="node-input-name"
+      placeholder="Name"
+      style="flex:1 1 auto; width:auto; min-width:50px;"
+    />
   </div>
   <div class="form-row">
-      <label for="node-input-mode"><i class="fa fa-cogs"></i> Mode</label>
-      <select id="node-input-mode" style="width:auto;">
-          <option value="script">Script (EVAL / EVALSHA)</option>
-          <option value="function">Function (FCALL)</option>
-      </select>
+    <label for="node-input-mode"><i class="fa fa-cogs"></i> Mode</label>
+    <select id="node-input-mode" style="width:auto;">
+      <option value="script">Script (EVAL / EVALSHA)</option>
+      <option value="function">Function (FCALL)</option>
+    </select>
   </div>
   <div class="form-row">
-      <label for="node-input-keyval"><i class="fa fa-list-ol"></i> Keys</label>
-      <input id="node-input-keyval" style="width: 60px; height: 1.7em;" value="0">
+    <label for="node-input-keyval"><i class="fa fa-list-ol"></i> Keys</label>
+    <input id="node-input-keyval" style="width: 60px; height: 1.7em;" value="0" />
   </div>
   <div class="form-row" id="redis-lua-fname-row">
-      <label for="node-input-fname"><i class="fa fa-bolt"></i> Function</label>
-      <input type="text" id="node-input-fname" placeholder="registered function name (required)">
+    <label for="node-input-fname"><i class="fa fa-bolt"></i> Function</label>
+    <input type="text" id="node-input-fname" placeholder="registered function name (required)" />
   </div>
   <div class="form-row" id="redis-lua-stored-row">
-      <label>&nbsp;</label>
-      <input type="checkbox" id="node-input-stored" style="display:inline-block; width:15px; vertical-align:baseline;">
-      <label for="node-input-stored" style="width:auto; margin-left:4px;">Stored Script (EVALSHA)</label>
+    <label>&nbsp;</label>
+    <input
+      type="checkbox"
+      id="node-input-stored"
+      style="display:inline-block; width:15px; vertical-align:baseline;"
+    />
+    <label for="node-input-stored" style="width:auto; margin-left:4px;"
+      >Stored Script (EVALSHA)</label
+    >
   </div>
   <div class="form-row">
-      <label>&nbsp;</label>
-      <input type="checkbox" id="node-input-readonly" style="display:inline-block; width:15px; vertical-align:baseline;">
-      <label for="node-input-readonly" style="width:auto; margin-left:4px;" title="Uses EVAL_RO / EVALSHA_RO / FCALL_RO">Read-only</label>
+    <label>&nbsp;</label>
+    <input
+      type="checkbox"
+      id="node-input-readonly"
+      style="display:inline-block; width:15px; vertical-align:baseline;"
+    />
+    <label
+      for="node-input-readonly"
+      style="width:auto; margin-left:4px;"
+      title="Uses EVAL_RO / EVALSHA_RO / FCALL_RO"
+      >Read-only</label
+    >
   </div>
   <div class="form-row">
-      <label>&nbsp;</label>
-      <input type="checkbox" id="node-input-block" style="display:inline-block; width:15px; vertical-align:baseline;">
-      <label for="node-input-block" style="width:auto; margin-left:4px;">Block Commands (dedicated connection)</label>
+    <label>&nbsp;</label>
+    <input
+      type="checkbox"
+      id="node-input-block"
+      style="display:inline-block; width:15px; vertical-align:baseline;"
+    />
+    <label for="node-input-block" style="width:auto; margin-left:4px;"
+      >Block Commands (dedicated connection)</label
+    >
   </div>
   <div class="form-row" style="margin-bottom: 0px;">
-      <label for="node-input-func"><i class="fa fa-code"></i> <span id="redis-lua-editor-label">Lua Script</span></label>
-      <input type="hidden" id="node-input-func" autofocus="autofocus">
-      <input type="hidden" id="node-input-noerr">
+    <label for="node-input-func"
+      ><i class="fa fa-code"></i> <span id="redis-lua-editor-label">Lua Script</span></label
+    >
+    <input type="hidden" id="node-input-func" autofocus="autofocus" />
+    <input type="hidden" id="node-input-noerr" />
   </div>
   <div class="form-row node-text-editor-row">
-      <div style="height: 250px;" class="node-text-editor" id="node-input-func-editor"></div>
+    <div style="height: 250px;" class="node-text-editor" id="node-input-func-editor"></div>
   </div>
 </script>
 
@@ -2368,25 +2468,25 @@ return cur
   });
 </script>
 
-<script type="text/x-red" data-template-name="redis-instance">
+<script type="text/html" data-template-name="redis-instance">
   <div class="form-row">
-      <label for="node-input-server"><i class="fa fa-globe"></i> Server</label>
-      <input type="text" id="node-input-server" placeholder="Server">
+    <label for="node-input-server"><i class="fa fa-globe"></i> Server</label>
+    <input type="text" id="node-input-server" placeholder="Server" />
   </div>
   <div class="form-row">
-      <label for="node-input-name"><i class="fa fa-tag"></i> Name</label>
-      <input type="text" id="node-input-name" placeholder="Name">
+    <label for="node-input-name"><i class="fa fa-tag"></i> Name</label>
+    <input type="text" id="node-input-name" placeholder="Name" />
   </div>
   <div class="form-row">
-      <label for="node-input-topic"><i class="fa fa-key"></i> Topic</label>
-      <input type="text" id="node-input-topic" placeholder="Topic">
+    <label for="node-input-topic"><i class="fa fa-key"></i> Topic</label>
+    <input type="text" id="node-input-topic" placeholder="Topic" />
   </div>
   <div class="form-row">
-      <label for="node-input-location"><i class="fa fa-terminal"></i> Context</label>
-      <select id="node-input-location">
-          <option value="flow" selected>Flow</option>
-          <option value="global">Global</option>
-      </select>
+    <label for="node-input-location"><i class="fa fa-terminal"></i> Context</label>
+    <select id="node-input-location">
+      <option value="flow" selected>Flow</option>
+      <option value="global">Global</option>
+    </select>
   </div>
 </script>
 

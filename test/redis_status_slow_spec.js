@@ -1,5 +1,5 @@
 "use strict";
-// Slow, local-only cases (docs/PLAN.md 9.5): a stalled peer must not hang the test-connection
+// Slow, local-only cases: a stalled peer must not hang the test-connection
 // route, and a stalled QUIT must not hang node close. Each case waits up to 40 s, so this spec
 // runs in `npm test` and not in CI_SPECS.
 const { describe, it, before, after } = require("node:test");

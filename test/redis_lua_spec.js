@@ -1,6 +1,6 @@
 "use strict";
 
-// redis-lua-script on the real Node-RED harness (docs/PLAN.md 6.2, 6.7), observed only through
+// redis-lua-script on the real Node-RED harness, observed only through
 // the admin API, /comms (status, Debug, Catch), the Node-RED log, a MONITOR client and direct
 // Redis clients. Phase A deploys every non-destructive case once; phase B flushes the script
 // cache and the function libraries once and then checks each recovery path.

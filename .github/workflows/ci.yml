@@ -99,9 +99,10 @@ jobs:
           path: test-results/deployment-logs/
           if-no-files-found: ignore
 
-  # Runtime coverage of redis.js and lib/ over all CI deployments (docs/PLAN.md 6.5). It needs
-  # every matrix job, so a failed job fails it too. The thresholds are the measured combined
-  # value rounded down (docs/TESTING.md records the numbers).
+  # Runtime coverage of redis.js and lib/ over all CI deployments. It needs every matrix job.
+  # If a matrix job fails, GitHub skips this job (it does not fail it). Each matrix job is a
+  # required check, so the merge stays blocked. The thresholds are the measured combined value
+  # rounded down (docs/TESTING.md records the numbers).
   coverage:
     name: Combined runtime coverage
     needs: redis-matrix
