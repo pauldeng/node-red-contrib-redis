@@ -25,9 +25,11 @@ const ALLOWED_KEYS = [
 // A TCP server; onConnection(socket) decides how it misbehaves. `events` emits "closed".
 async function listenTcp(onConnection, serverOptions = {}) {
   const sockets = new Set();
+  const accepted = { count: 0 };
   const events = new EventEmitter();
   const server = net.createServer(serverOptions, (socket) => {
     sockets.add(socket);
+    accepted.count++;
     socket.resume();
     socket.on("error", () => {});
     socket.on("close", () => {
@@ -41,6 +43,7 @@ async function listenTcp(onConnection, serverOptions = {}) {
   return {
     port: server.address().port,
     sockets,
+    accepted,
     events,
     closeAll() {
       for (const socket of sockets) {
@@ -66,7 +69,8 @@ function resp(value) {
   return "$" + String(value).length + "\r\n" + value + "\r\n";
 }
 
-// Answers like a sentinel that knows one master at host:port.
+// Answers like a sentinel that knows one master at host:port. A fake because a real Sentinel
+// cannot be told to name a primary that stalls.
 function fakeSentinel(host, port) {
   return listenTcp((socket) => {
     onCommands(socket, (words) => {
@@ -182,6 +186,8 @@ describe("slow connection cases", () => {
         try {
           const body = await post(c.body, 500);
           assert.equal(body.success, false, c.name);
+          // The route reached the stalled peer, so the failure is the stall, not discovery.
+          assert.ok(c.peer.accepted.count > 0, c.name + ": the peer got no connection");
           await socketsClosed(c.peer);
           results.emit("result", { name: c.name, ok: true });
         } catch (err) {
