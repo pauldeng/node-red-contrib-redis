@@ -1147,6 +1147,125 @@ test.describe("Node-RED Redis editor", () => {
     });
   });
 
+  // 4.1.1: Single and Cluster saves keep the saved TLS object, the JSON decides the
+  // cluster flag, and Done is disabled while the JSON is invalid.
+  test("redis-config keeps saved TLS, sets the cluster flag from JSON, blocks invalid JSON", async ({
+    page,
+  }) => {
+    nodeRed = await startNodeRed(noauthOptions());
+    await openEditor(page, nodeRed.url);
+
+    async function load(options, cluster) {
+      await page.evaluate(
+        ({ options, cluster }) => {
+          const node = RED.nodes.node("redis-config-1");
+          node.options = JSON.stringify(options);
+          node.optionsType = "json";
+          node.cluster = cluster;
+          node.credentials = { secrets: "" };
+        },
+        { options, cluster }
+      );
+      await openRedisConfig(page);
+    }
+
+    async function saved() {
+      await saveConfigDialog(page);
+      return page.evaluate(() => {
+        const node = RED.nodes.node("redis-config-1");
+        return { options: node.options, cluster: node.cluster };
+      });
+    }
+
+    function setJson(text) {
+      return page.evaluate(
+        (value) => RED.nodes.node("redis-config-1").redisConfigOptionsEditor.setValue(value, -1),
+        text
+      );
+    }
+
+    // Focus the visible options editor, then click Name: the editor blur syncs the form.
+    async function blurJson() {
+      await page.locator("#red-ui-tab-redis-config-tab-options").click();
+      await expect(page.locator("#redis-config-tab-options")).toBeVisible();
+      await page.evaluate(() => RED.nodes.node("redis-config-1").redisConfigOptionsEditor.focus());
+      await page.locator("#red-ui-tab-redis-config-tab-connection").click();
+      await page.locator("#node-config-input-name").click();
+    }
+
+    const tls = { ca: "CERT", servername: "test" };
+
+    await test.step("a Single save keeps the saved TLS object", async () => {
+      await load({ host: "10.0.0.1", port: 6380, tls }, false);
+      expect(JSON.parse((await saved()).options).tls).toEqual(tls);
+      await load({ host: "10.0.0.1", port: 6380, tls }, false);
+      await setInputValue(page, "#redis-config-single-host", "10.0.0.2");
+      expect(JSON.parse((await saved()).options)).toEqual({ host: "10.0.0.2", port: 6380, tls });
+    });
+
+    await test.step("a Cluster save keeps the saved TLS object of each row", async () => {
+      const nodes = [
+        { host: "10.0.0.1", port: 7000, tls },
+        { host: "10.0.0.2", port: 7001, tls: { servername: "other" } },
+      ];
+      await load(nodes, true);
+      expect(JSON.parse((await saved()).options)).toEqual(nodes);
+    });
+
+    await test.step("an AWS save keeps the saved TLS object", async () => {
+      const aws = [
+        {
+          host: "clustercfg.x.memorydb.ap-southeast-2.amazonaws.com",
+          port: 6379,
+          tls,
+          dnsLookupStrategy: "identity",
+        },
+      ];
+      await load(aws, true);
+      await expect(page.locator("#redis-config-cluster-provider")).toHaveValue("aws");
+      expect(JSON.parse((await saved()).options)).toEqual(aws);
+    });
+
+    await test.step("a saved object with a stale Cluster flag opens as Single", async () => {
+      await load({ host: "10.0.0.5", port: 6379 }, true);
+      await expect(page.locator("#redis-config-mode")).toHaveValue("single");
+      const result = await saved();
+      expect(JSON.parse(result.options)).toEqual({ host: "10.0.0.5", port: 6379 });
+      expect(result.cluster).toBe(false);
+    });
+
+    await test.step("JSON that changes a Cluster array to an object saves cluster false", async () => {
+      await load([{ host: "10.0.0.1", port: 7000 }], true);
+      await setJson('{"host":"10.0.0.3","port":6379}');
+      await blurJson();
+      await expect(page.locator("#redis-config-mode")).toHaveValue("single");
+      const result = await saved();
+      expect(JSON.parse(result.options)).toEqual({ host: "10.0.0.3", port: 6379 });
+      expect(result.cluster).toBe(false);
+    });
+
+    await test.step("invalid JSON disables Done until it is corrected", async () => {
+      await load({ host: "10.0.0.1", port: 6379 }, false);
+      const done = page.locator("#node-config-dialog-ok");
+      await setJson('{"host":');
+      await expect(done).toBeDisabled();
+      // A blur syncs the form from the last valid JSON: Done must stay disabled.
+      await blurJson();
+      await expect(done).toBeDisabled();
+      await expect(done).toHaveAttribute("title", "Invalid JSON on the ConnString tab");
+      // The keyboard shortcut for Done does not save either.
+      await page.evaluate(() => RED.actions.invoke("core:confirm-edit-tray"));
+      await expect(page.locator("#node-config-dialog-edit-form")).toBeVisible();
+      await expect(page.locator("#redis-config-options-editor-message")).toContainText(
+        "Invalid JSON"
+      );
+      await setJson('{"host":"10.0.0.4","port":6379}');
+      await expect(done).toBeEnabled();
+      await expect(done).not.toHaveAttribute("title");
+      expect(JSON.parse((await saved()).options)).toEqual({ host: "10.0.0.4", port: 6379 });
+    });
+  });
+
   // U1: a change in the dialog clears the Test result, and the reply of an older Test
   // request does not show.
   test("redis-config clears a stale Test result", async ({ page }) => {

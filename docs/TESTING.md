@@ -160,7 +160,7 @@ To run the full glob of spec files against a Redis that you started yourself, us
 npm run test:node:all
 ```
 
-`test:node:all` passes `--test-concurrency=1`, so the spec files run one at a time. The files share one live Redis or Valkey server and change global server state (`CONFIG SET`, ACL users, `SLOWLOG`). With the default concurrent execution of files of `node:test`, these changes cause races.
+`test:node:all` passes `--test-concurrency=1`, so the spec files run one at a time. The files share one live Redis or Valkey server and change global server state (`CONFIG SET`, ACL users, `SLOWLOG`, `SCRIPT FLUSH`). The Lua spec deletes only the function libraries that it creates. With the default concurrent execution of files of `node:test`, these changes cause races.
 
 The raw full glob includes the topology specs. The Cluster, Sentinel and MemoryDB specs skip themselves outside their own `REDIS_DEPLOYMENT`. The report shows them as skipped. The Unix socket spec skips if `REDIS_DEPLOYMENT=single-unix` and `REDIS_UNIX_SOCKET_PATH` are not set. `npm test` excludes all topology specs from standalone runs. It runs them only in their own deployment stage.
 

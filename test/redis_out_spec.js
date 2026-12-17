@@ -219,6 +219,13 @@ const ROWS = [
     error: /zadd requires payload/,
   },
   {
+    id: "err-zadd-nomember",
+    command: "zadd",
+    msgs: () => [{ payload: { score: 5 } }],
+    error: /zadd requires payload/,
+    verify: async (c, k) => assert.equal(await c.exists(k), 0, "nothing written"),
+  },
+  {
     id: "err-wrongtype",
     command: "rpush",
     seed: (c, k) => c.set(k, "i-am-a-string"),
@@ -319,6 +326,7 @@ describe("redis-out node", () => {
       const k = P + row.id;
       if (row.error) {
         assert.match(results.get(row.id).data.msg.error.message, row.error);
+        await row.verify?.(client, k);
       } else {
         await row.verify(client, k);
       }

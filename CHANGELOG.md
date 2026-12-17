@@ -3,6 +3,28 @@
 This file documents all notable changes to this project. This project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.1.1] - 2026-12-18
+
+No breaking changes.
+
+### Fixed
+
+- **TLS options are kept.** When you open and save a Single, Cluster, or AWS MemoryDB /
+  ElastiCache config with TLS on, the editor keeps the saved `tls` object (for example `ca`
+  and `servername`). Before, it replaced
+  the object with `{}`, and a connection to a server with a private CA failed.
+- **Lua Script and Function do not run twice.** Recovery starts only on the exact cache-miss
+  reply of Redis or Valkey. Before, a script or function that returned its own error that
+  started with `NOSCRIPT` or `ERR Function not found` ran a second time, and its writes
+  occurred two times.
+- **The JSON decides the Cluster flag.** If you change a Cluster array to one object in the
+  JSON editor, the saved config is no longer a Cluster config. Before, the deploy failed.
+- **Invalid JSON is not lost.** While the JSON options are not valid, the editor shows
+  "Invalid JSON" and disables **Update** (**Add** for a new config). Before, the button saved
+  the old options and did not tell you.
+- **`zadd` needs a member.** A `redis-out` `zadd` payload of `{score}` without `member` goes
+  to a Catch node. Before, Redis received the member `"undefined"`.
+
 ## [4.1.0] - 2026-12-16
 
 No breaking changes.
