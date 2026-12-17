@@ -189,6 +189,11 @@
     margin-left: 10px;
     color: var(--red-ui-secondary-text-color);
   }
+  /* Keep "Invalid JSON" in one piece beside the Prettify button. */
+  #redis-config-options-editor-message {
+    display: inline-block;
+    white-space: nowrap;
+  }
   .redis-config-inline-message.redis-config-error {
     color: var(--red-ui-text-color-error);
   }
@@ -868,7 +873,15 @@
         // The tray's Done handler checks the class; the keyboard shortcut ignores the property.
         $("#node-config-dialog-ok")
           .prop("disabled", jsonInvalid || pathInvalid)
-          .toggleClass("disabled", jsonInvalid || pathInvalid);
+          .toggleClass("disabled", jsonInvalid || pathInvalid)
+          .attr(
+            "title",
+            jsonInvalid
+              ? "Invalid JSON on the ConnString tab"
+              : pathInvalid
+                ? "A socket path is required"
+                : null
+          );
       }
 
       function checkOptionsJson() {
@@ -885,7 +898,7 @@
         jsonInvalid = invalid;
         updateDoneButton();
         $("#redis-config-options-editor-message")
-          .text(invalid ? "Invalid JSON. Correct it to enable Done." : "")
+          .text(invalid ? "Invalid JSON" : "")
           .toggleClass("redis-config-error", invalid);
       }
 

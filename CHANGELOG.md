@@ -20,8 +20,8 @@ No breaking changes.
 - **The JSON decides the Cluster flag.** If you change a Cluster array to one object in the
   JSON editor, the saved config is no longer a Cluster config. Before, the deploy failed.
 - **Invalid JSON is not lost.** While the JSON options are not valid, the editor shows
-  "Invalid JSON" and disables **Done**. Before, Done saved the old options and did not tell
-  you.
+  "Invalid JSON" and disables **Update** (**Add** for a new config). Before, the button saved
+  the old options and did not tell you.
 - **`zadd` needs a member.** A `redis-out` `zadd` payload of `{score}` without `member` goes
   to a Catch node. Before, Redis received the member `"undefined"`.
 

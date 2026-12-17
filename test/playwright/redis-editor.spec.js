@@ -1252,6 +1252,7 @@ test.describe("Node-RED Redis editor", () => {
       // A blur syncs the form from the last valid JSON: Done must stay disabled.
       await blurJson();
       await expect(done).toBeDisabled();
+      await expect(done).toHaveAttribute("title", "Invalid JSON on the ConnString tab");
       // The keyboard shortcut for Done does not save either.
       await page.evaluate(() => RED.actions.invoke("core:confirm-edit-tray"));
       await expect(page.locator("#node-config-dialog-edit-form")).toBeVisible();
@@ -1260,6 +1261,7 @@ test.describe("Node-RED Redis editor", () => {
       );
       await setJson('{"host":"10.0.0.4","port":6379}');
       await expect(done).toBeEnabled();
+      await expect(done).not.toHaveAttribute("title");
       expect(JSON.parse((await saved()).options)).toEqual({ host: "10.0.0.4", port: 6379 });
     });
   });
