@@ -3,7 +3,7 @@
 // redis-lua-script on the real Node-RED harness, observed only through
 // the admin API, /comms (status, Debug, Catch), the Node-RED log, a MONITOR client and direct
 // Redis clients. Phase A deploys every non-destructive case once; phase B flushes the script
-// cache and the function libraries once and then checks each recovery path.
+// cache and deletes the test function libraries once, then checks each recovery path.
 const { describe, it, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const net = require("node:net");
@@ -80,8 +80,18 @@ function startMonitor(probe) {
   };
 }
 
-const lib = (name, fn, body, flags) =>
-  `#!lua name=${name}\nredis.register_function{function_name='${fn}', callback=function(keys, args) ${body} end${flags ? `, flags={'${flags}'}` : ""}}`;
+// Every library that this spec creates. Cleanup deletes only these names.
+const TEST_LIBRARIES = new Set();
+const lib = (name, fn, body, flags) => {
+  TEST_LIBRARIES.add(name);
+  return `#!lua name=${name}\nredis.register_function{function_name='${fn}', callback=function(keys, args) ${body} end${flags ? `, flags={'${flags}'}` : ""}}`;
+};
+// FUNCTION FLUSH would also delete the libraries of other users of a shared server.
+async function deleteTestLibraries(probe) {
+  for (const entry of await probe.function("LIST")) {
+    if (TEST_LIBRARIES.has(entry[1])) await probe.function("DELETE", entry[1]);
+  }
+}
 const GET_FN = "return redis.call('GET', keys[1])";
 
 const luaNode = (id, over = {}, server = "cfg") => ({
@@ -180,6 +190,25 @@ const ERR_ROWS = [
     error: /NOSCRIPT lookup failed/,
     cmds: ["evalsha"],
   },
+  {
+    id: "prefix",
+    fn: ["redis.call('INCR', keys[1]); return redis.error_reply('ERR Function not found here')"],
+    node: { mode: "function", keyval: 1 },
+    once: true,
+    error: /Function not found here/,
+    cmds: ["fcall"],
+  },
+  {
+    id: "noscript",
+    node: {
+      stored: true,
+      keyval: 1,
+      func: "redis.call('INCR', KEYS[1])\nreturn redis.error_reply('NOSCRIPT business error')",
+    },
+    once: true,
+    error: /NOSCRIPT business error/,
+    cmds: ["evalsha"],
+  },
   { id: "nofname", fn: [GET_FN], node: { mode: "function", fname: "" }, error: /function name/i },
   {
     id: "nosrc",
@@ -189,7 +218,7 @@ const ERR_ROWS = [
   // keyval > 0 needs the keys as an array: a string payload is rejected before Redis
   { id: "notarray", node: { keyval: 1, func: GET }, payload: "a-string", error: /not Array/ },
 ];
-// Phase B rows: the script cache or the libraries are flushed after phase A.
+// Phase B rows: after phase A, the script cache is flushed and the test libraries are deleted.
 const B_ROWS = [
   {
     id: "nos",
@@ -313,7 +342,13 @@ describe("redis-lua-script on the real Node-RED harness", () => {
       await probe.set(keyOf("nos"), "nos-value");
       await probe.set(keyOf("nosro"), "nosro-value");
       await probe.set(keyOf("rec"), "rec-value");
-      await probe.del(keyOf("faux"), keyOf("anchored"), keyOf("coal"));
+      await probe.del(
+        keyOf("faux"),
+        keyOf("anchored"),
+        keyOf("prefix"),
+        keyOf("noscript"),
+        keyOf("coal")
+      );
       const rows = [...A_NODES, ...B_NODES];
       await nr.deploy([
         cfg(),
@@ -459,14 +494,14 @@ describe("redis-lua-script on the real Node-RED harness", () => {
     });
   });
 
-  describe("phase B: recovery after SCRIPT FLUSH and FUNCTION FLUSH", () => {
+  describe("phase B: recovery after SCRIPT FLUSH and FUNCTION DELETE", () => {
     let base;
     let recCursor;
     before(async () => {
       base = mon.mark();
       recCursor = nr.mark();
       await probe.script("flush");
-      await probe.function("flush");
+      await deleteTestLibraries(probe);
       await probe.del(keyOf("coal"));
       for (const row of B_ROWS) {
         await nr.inject(`inj-${row.id}`);
@@ -673,7 +708,7 @@ describe("redis-lua-script on the real Node-RED harness", () => {
         ),
       ]);
       await status("late", "library loaded");
-      await probe.function("flush");
+      await deleteTestLibraries(probe);
       // The FCALL, and the QUIT of the close behind it, wait on the paused connection.
       await probe.client("PAUSE", 10_000, "WRITE");
       try {
@@ -827,7 +862,7 @@ describe("redis-lua-script on the real Node-RED harness", () => {
             ),
           ]);
           await status("held", "library loaded");
-          await probe.function("flush");
+          await deleteTestLibraries(probe);
           proxy.arm();
           const held = on(proxy.events, "held", { signal: AbortSignal.timeout(10_000) });
           const cursor = nr.mark();
@@ -880,7 +915,7 @@ describe("redis-lua-script on the real Node-RED harness", () => {
       await status("fan-b", "library loaded");
       const ids = await sharedIds();
       assert.equal(ids.length, 1, "both nodes use one connection");
-      await probe.function("flush");
+      await deleteTestLibraries(probe);
       const cursor = nr.mark();
       await probe.client("KILL", "ID", ids[0]);
       for (const id of ["fan-a", "fan-b"]) {
@@ -901,7 +936,7 @@ describe("redis-lua-script on the real Node-RED harness", () => {
       await status("fan-a", "library loaded");
       const ids = await sharedIds();
       assert.equal(ids.length, 1);
-      await probe.function("flush");
+      await deleteTestLibraries(probe);
       // Deploy only the new node: the config and fan-a keep their ready connection.
       await nr.deploy(
         [fanCfg(), ...flow(fanLua("fan-a", "t4fanjoina"), fanLua("fan-late", "t4fanjoinb"))],

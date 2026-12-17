@@ -225,6 +225,8 @@
       var node = this;
       var isSyncing = false;
       var optionsEditor = null;
+      var jsonInvalid = false;
+      var pathInvalid = false;
       var singleTcpFamily;
       var formMode;
       // Each Test takes a number. A change in the dialog clears the result and takes a new
@@ -307,7 +309,7 @@
         return !!(options && options.tls);
       }
 
-      function applyOptionalConnectionOptions(target, source) {
+      function applyOptionalConnectionOptions(target, source, savedTls) {
         var username = (source.username || "").trim();
         var password = source.password || "";
         var db = source.db;
@@ -321,7 +323,7 @@
           target.db = asNumber(db, 0);
         }
         if (source.tls) {
-          target.tls = {};
+          target.tls = savedTls && typeof savedTls === "object" ? savedTls : {};
         }
         return target;
       }
@@ -456,12 +458,16 @@
           }
           tls = $("#redis-config-single-tls").is(":checked");
         }
-        return applyOptionalConnectionOptions(base, {
-          username: $("#redis-config-single-username").val(),
-          password: $("#redis-config-single-password").val(),
-          db: $("#redis-config-single-db").val(),
-          tls: tls,
-        });
+        return applyOptionalConnectionOptions(
+          base,
+          {
+            username: $("#redis-config-single-username").val(),
+            password: $("#redis-config-single-password").val(),
+            db: $("#redis-config-single-db").val(),
+            tls: tls,
+          },
+          existing && !Array.isArray(existing) ? existing.tls : undefined
+        );
       }
 
       function buildClusterOptions(existing) {
@@ -480,11 +486,17 @@
             port: endpoint.port,
           });
           delete awsNode.db;
-          awsNode = applyOptionalConnectionOptions(awsNode, {
-            username: auth.username,
-            password: auth.password,
-            tls: false,
-          });
+          // The runtime turns TLS on for AWS. Keep a saved tls object (for example a CA).
+          var awsTls = existingNodes[0] && existingNodes[0].tls;
+          awsNode = applyOptionalConnectionOptions(
+            awsNode,
+            {
+              username: auth.username,
+              password: auth.password,
+              tls: !!awsTls,
+            },
+            awsTls
+          );
           awsNode.dnsLookupStrategy = "identity";
           return [awsNode];
         }
@@ -494,11 +506,15 @@
             port: asNumber(item.port, 6379),
           });
           delete nodeOptions.db;
-          return applyOptionalConnectionOptions(nodeOptions, {
-            username: item.username,
-            password: item.password,
-            tls: item.tls,
-          });
+          return applyOptionalConnectionOptions(
+            nodeOptions,
+            {
+              username: item.username,
+              password: item.password,
+              tls: item.tls,
+            },
+            item.saved && item.saved.tls
+          );
         });
       }
 
@@ -708,7 +724,8 @@
         var message = $("#redis-config-single-path-message");
         var path = ($("#redis-config-single-path").val() || "").trim();
         var valid = !active || !!path;
-        $("#node-config-dialog-ok").prop("disabled", !valid);
+        pathInvalid = !valid;
+        updateDoneButton();
         if (!active) {
           message.text("").removeClass("redis-config-error");
           return true;
@@ -814,6 +831,8 @@
         }
         var value = parseJsonOptions();
         if (value) {
+          // The JSON decides the mode: an array is a Cluster, an object is not.
+          $("#node-config-input-cluster").prop("checked", Array.isArray(value));
           populateFormFromOptions(value);
         }
       }
@@ -841,6 +860,33 @@
           $("#redis-config-options-raw-help").text(help[type] || "");
           $("#redis-config-options-raw").val(lastEnvOptions);
         }
+      }
+
+      // Done is disabled while the JSON or the Unix socket path is not valid, so an edit is
+      // never lost and the old options are not saved.
+      function updateDoneButton() {
+        // The tray's Done handler checks the class; the keyboard shortcut ignores the property.
+        $("#node-config-dialog-ok")
+          .prop("disabled", jsonInvalid || pathInvalid)
+          .toggleClass("disabled", jsonInvalid || pathInvalid);
+      }
+
+      function checkOptionsJson() {
+        var invalid = false;
+        if ($("#redis-config-options-type").val() === "json") {
+          var content = optionsEditor.getValue();
+          try {
+            JSON.parse(content);
+            $("#node-config-input-options").val(content);
+          } catch (e) {
+            invalid = true;
+          }
+        }
+        jsonInvalid = invalid;
+        updateDoneButton();
+        $("#redis-config-options-editor-message")
+          .text(invalid ? "Invalid JSON. Correct it to enable Done." : "")
+          .toggleClass("redis-config-error", invalid);
       }
 
       function prettifyEditorJson() {
@@ -981,6 +1027,10 @@
         parseJsonOptions() || {},
         RedisEditor.parseSecrets($("#node-config-input-secrets").val())
       );
+      if ($("#redis-config-options-type").val() === "json") {
+        // The JSON decides the mode: a flow saved by 4.1.0 can have a stale Cluster flag.
+        $("#node-config-input-cluster").prop("checked", Array.isArray(initialOptions));
+      }
       populateFormFromOptions(initialOptions);
       if ($("#redis-config-options-type").val() === "json") {
         setEditorValue(prettyOptions(initialOptions));
@@ -1037,6 +1087,7 @@
           lastEnvOptions = $("#redis-config-options-raw").val();
         }
         updateOptionsType();
+        checkOptionsJson();
         if ($("#redis-config-options-type").val() === "json") {
           syncConnectionToEditor();
         }
@@ -1050,14 +1101,7 @@
         prettifyEditorJson();
       });
       optionsEditor.getSession().on("change", function () {
-        var content = optionsEditor.getValue();
-        try {
-          JSON.parse(content);
-          $("#node-config-input-options").val(content);
-        } catch (e) {
-          // Non-JSON content (e.g. AWS dnsLookup appended) - keep existing hidden field value
-        }
-        $("#redis-config-options-editor-message").text("").removeClass("redis-config-error");
+        checkOptionsJson();
         clearTestResult();
       });
       optionsEditor.on("blur", syncEditorToForm);
@@ -1082,8 +1126,8 @@
         try {
           parsed = JSON.parse(editorVal);
         } catch (e) {
-          // Non-JSON editor content (e.g. AWS dnsLookup appended) -
-          // fall back to the hidden field kept in sync by syncConnectionToEditor
+          // Not reached while Done is disabled. Keep the last valid JSON, which still goes
+          // through extractSecrets.
           try {
             parsed = JSON.parse($("#node-config-input-options").val());
           } catch (e2) {
@@ -1112,7 +1156,12 @@
         $("#node-config-input-options").val($("#redis-config-options-raw").val());
         $("#node-config-input-secrets").val("");
       }
-      $("#node-config-input-cluster").prop("checked", $("#redis-config-mode").val() === "cluster");
+      $("#node-config-input-cluster").prop(
+        "checked",
+        type === "json" && parsed !== null && parsed !== undefined
+          ? Array.isArray(parsed)
+          : $("#redis-config-mode").val() === "cluster"
+      );
       if (this.redisConfigOptionsEditor) {
         this.redisConfigOptionsEditor.destroy();
         this.redisConfigOptionsEditor = null;

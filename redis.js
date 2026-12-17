@@ -461,7 +461,13 @@ module.exports = function (RED) {
             await client.xadd(topic, "*", ...xaddFields(msg.payload));
           } else if (node.command === "zadd") {
             const p = msg.payload;
-            if (p && typeof p === "object" && !Array.isArray(p) && "score" in p) {
+            if (
+              p &&
+              typeof p === "object" &&
+              !Array.isArray(p) &&
+              "score" in p &&
+              p.member !== undefined
+            ) {
               const member = node.obj ? JSON.stringify(p.member) : String(p.member);
               await client.zadd(topic, p.score, member);
             } else if (Array.isArray(p)) {
@@ -594,13 +600,14 @@ module.exports = function (RED) {
   }
   RED.nodes.registerType("redis-command", RedisCmd);
 
-  // Redis error replies use stable, fixed-case prefixes ("NOSCRIPT ...",
-  // "ERR Function not found ..."). Anchor on the prefix so a user script or
-  // function whose own error merely CONTAINS the phrase never triggers
-  // recovery (which would re-execute a possibly non-idempotent call).
-  function redisErrorStartsWith(err, prefix) {
-    return !!(err && typeof err.message === "string" && err.message.startsWith(prefix));
-  }
+  // The exact cache-miss replies of Redis and Valkey. A user script or function can return
+  // an error that starts with the same text: only an exact match starts recovery, which
+  // runs the call again.
+  const SCRIPT_MISSING = new Set([
+    "NOSCRIPT No matching script. Please use EVAL.", // Redis
+    "NOSCRIPT No matching script.", // Valkey
+  ]);
+  const FUNCTION_MISSING = "ERR Function not found";
 
   function RedisLua(n) {
     RED.nodes.createNode(this, n);
@@ -798,7 +805,7 @@ module.exports = function (RED) {
           try {
             res = await client[fcallCmd](argsWith(node.fname));
           } catch (err) {
-            if (!closed && redisErrorStartsWith(err, "ERR Function not found")) {
+            if (!closed && err?.message === FUNCTION_MISSING) {
               const name = await reloadLibrary();
               if (closed) throw err;
               node.libname = name;
@@ -816,7 +823,7 @@ module.exports = function (RED) {
           try {
             res = await client[evalshaCmd](argsWith(node.sha1));
           } catch (err) {
-            if (!closed && redisErrorStartsWith(err, "NOSCRIPT")) {
+            if (!closed && SCRIPT_MISSING.has(err?.message)) {
               const evalCmd = node.readonly ? "eval_ro" : "eval";
               res = await client[evalCmd](argsWith(node.func));
             } else {
